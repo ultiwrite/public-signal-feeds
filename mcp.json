@@ -1,9 +1,9 @@
 {
   "mcpServers": {
     "dws-public-signals": {
-      "url": "https://dws-public-signals.ultiwrite.workers.dev/mcp",
+      "url": "https://signals.estcheck.com/mcp",
       "transport": "streamable-http",
-      "description": "Live post-L&I US DOT FMCSA MOTUS insurance suspension lookup & daily XML-parsed SEC EDGAR Form D private offerings."
+      "description": "Live post-L&I US DOT FMCSA MOTUS insurance cancellations/suspensions, XML-parsed SEC EDGAR Form D private offerings, and USAspending commercial prime awards."
     }
   }
 }

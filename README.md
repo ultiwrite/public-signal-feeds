@@ -1,56 +1,57 @@
-# DWS Public Signals — FMCSA MOTUS (Post-L&I) & SEC EDGAR Form D Longitudinal Feeds
+# DWS Public Signals (EstCheck) — FMCSA MOTUS, SEC Form D & Federal Awards
 
-Live hosted service & MCP server: **https://dws-public-signals.ultiwrite.workers.dev/**
+- **Live Web & Instant Checkout**: https://signals.estcheck.com/
+- **Companion Commercial Conditions Storefront**: https://estcheck.com/
+- **Live Remote MCP Server (No Auth Required for Read/Lookup)**: `https://signals.estcheck.com/mcp`
 
-Two high-intent public-record commercial intelligence streams archived every 6 hours with SHA-256 content-addressed provenance receipts:
+Continuous, paginated public-record commercial intelligence archived with SHA-256 content-addressed receipts on Cloudflare R2 + D1:
 
-1. **FMCSA MOTUS Post-L&I Carrier Insurance Suspensions & New Authorities**
-   - Built for commercial trucking insurance producers, MGAs, freight factoring desks, and freight brokers after FMCSA retired legacy `li-public.fmcsa.dot.gov` on May 14, 2026.
-   - Joins official US DOT Socrata MOTUS datasets (`e67p-xyd5` RevokeSuspend, `dm5j-zc6c` AuthHist, `az4n-8mr2` Company Census, `inys-ebih` Motus Carrier, `3uet-3z4i` Motus InsHist).
-   - Delivers 30-day involuntary insurance-cancellation notices, newly granted MC/USDOT authorities, fleet size (`power_units`), driver count, hazmat flag, carrier age, required BIPD coverage, and incumbent insurer.
-   - Strict TCPA/DNC hygiene: bulk CSV/JSON exports omit personal phone numbers and email addresses. Not for FCRA-regulated personal eligibility decisions.
+1. **FMCSA MOTUS Post-L&I Carrier Insurance Suspensions, Pending BMC-35 Cancellations & New Authorities**
+   - Built after FMCSA retired legacy `li-public.fmcsa.dot.gov` on May 14, 2026.
+   - Joins official US DOT Socrata MOTUS tables (`e67p-xyd5`, `dm5j-zc6c`, `3uet-3z4i`, `az4n-8mr2`, `inys-ebih`, `x96h-evps`) for 30-day involuntary suspension notices, pending BMC-35 cancellations, newly active MC/USDOT authorities, fleet size (`power_units`), hazmat flag, carrier age, required BIPD coverage, and incumbent insurer.
+   - Strict TCPA/DNC hygiene (personal phones/emails omitted from bulk exports). Not a consumer reporting agency; not for FCRA-regulated personal eligibility decisions.
+2. **SEC EDGAR Form D / D-A Daily Private Capital Offerings (XML-Parsed)**
+   - Complete paginated extraction directly from SEC EDGAR `primary_doc.xml`: issuer legal name, state, city, industry group, total offering USD, amount sold, minimum investment, first sale date, lead executive officer/GP, and broker-dealer compensation flag.
+3. **USAspending.gov Commercial Federal Prime Awards ($250k–$25M Band)**
+   - Newly awarded SMB and mid-market federal prime contracts triggering immediate commercial spend on surety/performance bonds, insurance, DCAA compliance, staffing, and receivables financing.
 
-2. **SEC EDGAR Form D Daily Private Capital Offerings (XML-Parsed)**
-   - Built for commercial D&O/E&O insurance brokers, venture banks, fund administrators, CPAs, and deal origination teams.
-   - Parses official SEC EDGAR `primary_doc.xml` directly for legal entity name, state, city, industry group, total offering USD, total amount sold, minimum investment, first sale date, lead executive officer/GP, and broker-dealer compensation flag.
+## Live Instant Checkout (Stripe Live -> Immediate Self-Serve CSV/JSON Fulfillment)
 
-## Live Endpoints (No Key Required for Samples & Lookups)
+- **Single-Entity Verified Federal Dossier ($15 one-time)**: https://buy.stripe.com/14A00k2f4g9w47e1Aaak00c
+- **Custom Filtered Backfill Extract ($49 one-time)**: https://buy.stripe.com/eVqbJ2bPE0aygU03Iiak00d
+- **FMCSA MOTUS Daily Event Feed ($79/month)**: https://buy.stripe.com/4gMcN69Hw1eC1Z67Yyak00e
+- **SEC Form D Daily Private Capital Feed ($99/month)**: https://buy.stripe.com/4gM3cwg5U6yW5bidiSak00f
 
-- Web Explorer & Commercial Offers: https://dws-public-signals.ultiwrite.workers.dev/
-- Live Post-L&I USDOT Lookup: `https://dws-public-signals.ultiwrite.workers.dev/dot/2792286` (or `/api/dot/2792286`)
-- Live FMCSA MOTUS CSV / JSON Sample: `/api/motus/sample.csv` · `/api/motus/sample.json`
-- Live SEC Form D CSV / JSON Sample: `/api/form-d/sample.csv` · `/api/form-d/sample.json`
-- MCP JSON-RPC 2.0 Server: `POST https://dws-public-signals.ultiwrite.workers.dev/mcp`
-- RSS Tapes: `/feed/motus.xml` · `/feed/form-d.xml`
-- Archive Status & SHA-256 Receipts: `/api/status`
+## Remote MCP Tools (`POST https://signals.estcheck.com/mcp`)
 
-## Repository Contents
+- `lookup_usdot_motus(usdot)` — Live post-L&I insurance, suspension & authority lookup for any US motor carrier
+- `query_motus_events(event_type, state, min_power_units, limit)`
+- `query_pending_cancellations(state, min_power_units, limit)`
+- `query_form_d_filings(state, industry, min_offering_usd, limit)`
+- `query_federal_awards(state, min_usd, limit)`
+- `get_archive_status()`
 
-- `actors/fmcsa-motus-events/` — Ready-to-publish Apify Store Pay-Per-Event Actor (`$0.02/record`, event key `motus-event-record`)
-- `actors/sec-form-d-daily/` — Ready-to-publish Apify Store Pay-Per-Event Actor (`$0.02/filing`, event key `form-d-filing-parsed`)
-- `cli/dws-signals.mjs` — Zero-dependency Node 22 CLI
-- `mcp.json` — Plug-and-play MCP server config for Claude Desktop, Cursor, and MCP clients
-- `worker/src/index.js` — Cloudflare Worker source (D1 + R2 + 6h Cron)
+Connect in Claude Code:
+```bash
+claude mcp add --transport http dws-public-signals https://signals.estcheck.com/mcp
+```
 
-## Quick Start (Zero Dependencies, Node 22+)
+## Free Live CSV / JSON Samples & CLI
+
+- MOTUS CSV: https://signals.estcheck.com/api/motus/sample.csv
+- Pending BMC-35 CSV: https://signals.estcheck.com/api/bmc35/sample.csv
+- SEC Form D CSV: https://signals.estcheck.com/api/form-d/sample.csv
+- Federal Awards CSV: https://signals.estcheck.com/api/awards/sample.csv
 
 ```bash
 node cli/dws-signals.mjs dot 2792286
-node cli/dws-signals.mjs motus --state TX --type suspension_notice
+node cli/dws-signals.mjs bmc35
 node cli/dws-signals.mjs form-d --industry Technology
+node cli/dws-signals.mjs awards
 node cli/dws-signals.mjs status
 ```
 
-## Deploying Actors to Apify Store (GitHub-Linked)
+## Apify Store Pay-Per-Event Actors (Ready for GitHub-Linked Import)
 
-In Apify Console -> **Actors -> Create new -> Link Git repository**:
-1. Repository URL: this repository URL
-2. Subdirectory: `actors/fmcsa-motus-events` (or `actors/sec-form-d-daily`)
-3. Monetization -> **Pay per event** -> configure `motus-event-record` (`$0.02`) / `form-d-filing-parsed` (`$0.02`).
-
-## Commercial Feeds
-
-- **FMCSA MOTUS Daily Event Feed**: $79/month (all 50 states, CSV + JSON)
-- **SEC Form D Daily Private Capital Feed**: $99/month (CSV + JSON)
-- **Custom Filtered Backfill Extract**: $49 one-time (delivered within 1 business day with SHA-256 provenance)
-- Order via https://dws-public-signals.ultiwrite.workers.dev/#order
+- `actors/fmcsa-motus-events` (`motus-event-record` @ $0.02/record)
+- `actors/sec-form-d-daily` (`form-d-filing-parsed` @ $0.02/filing)
