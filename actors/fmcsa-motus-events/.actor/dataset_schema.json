@@ -1,0 +1,27 @@
+{
+  "actorSpecification": 1,
+  "fields": {},
+  "views": {
+    "overview": {
+      "title": "FMCSA MOTUS Carrier Events",
+      "transformation": {
+        "fields": [
+          "event_type",
+          "event_date",
+          "effective_date",
+          "usdot_number",
+          "docket_number",
+          "legal_name",
+          "phy_city",
+          "phy_state",
+          "power_units",
+          "total_drivers",
+          "incumbent_insurer"
+        ]
+      },
+      "display": {
+        "component": "table"
+      }
+    }
+  }
+}

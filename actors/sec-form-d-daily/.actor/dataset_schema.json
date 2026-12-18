@@ -1,0 +1,26 @@
+{
+  "actorSpecification": 1,
+  "fields": {},
+  "views": {
+    "overview": {
+      "title": "SEC EDGAR Form D Private Placements",
+      "transformation": {
+        "fields": [
+          "file_date",
+          "form_type",
+          "entity_name",
+          "state",
+          "city",
+          "industry_group",
+          "total_offering_usd",
+          "total_sold_usd",
+          "lead_related_person",
+          "edgar_url"
+        ]
+      },
+      "display": {
+        "component": "table"
+      }
+    }
+  }
+}
