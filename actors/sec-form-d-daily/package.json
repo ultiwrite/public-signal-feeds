@@ -1,0 +1,13 @@
+{
+  "name": "sec-form-d-daily-actor",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "US SEC EDGAR Form D XML-parsed daily private offerings Apify Pay-Per-Event Actor",
+  "main": "src/main.js",
+  "scripts": {
+    "start": "node src/main.js"
+  },
+  "dependencies": {
+    "apify": "^3.2.0"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "actorSpecification": 1,
+  "name": "sec-form-d-daily-private-placements",
+  "title": "SEC EDGAR Form D Daily Private Capital Offerings (XML-Parsed)",
+  "description": "Extracts and parses daily US SEC EDGAR Form D and D/A private capital offerings directly from primary_doc.xml: legal issuer, state, city, industry group, total offering USD, amount sold, minimum investment, first sale date, lead executive officer/GP, and broker-dealer flag.",
+  "version": "1.0",
+  "meta": {
+    "templateId": "js-start"
+  },
+  "input": "./input_schema.json",
+  "dockerfile": "./Dockerfile"
+}

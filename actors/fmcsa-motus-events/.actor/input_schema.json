@@ -1,0 +1,48 @@
+{
+  "title": "FMCSA MOTUS Events Input",
+  "type": "object",
+  "schemaVersion": 1,
+  "properties": {
+    "eventTypes": {
+      "title": "Event Types",
+      "type": "array",
+      "description": "Which FMCSA MOTUS events to extract.",
+      "default": ["suspension_notice", "new_authority"],
+      "editor": "select",
+      "items": {
+        "type": "string",
+        "enum": ["suspension_notice", "new_authority"]
+      }
+    },
+    "lookbackDays": {
+      "title": "Lookback Days",
+      "type": "integer",
+      "description": "How many days back from today (UTC) to pull MOTUS events.",
+      "default": 3,
+      "minimum": 1,
+      "maximum": 30
+    },
+    "states": {
+      "title": "Filter States (optional 2-letter codes)",
+      "type": "array",
+      "description": "Optional list of 2-letter US state codes (e.g. [\"TX\", \"FL\", \"CA\"]). Leave empty for all 50 states.",
+      "default": [],
+      "editor": "stringList"
+    },
+    "minPowerUnits": {
+      "title": "Minimum Fleet Size (Power Units)",
+      "type": "integer",
+      "description": "Only return carriers with at least this many trucks/power units (0 returns all).",
+      "default": 0,
+      "minimum": 0
+    },
+    "maxResults": {
+      "title": "Max Records",
+      "type": "integer",
+      "description": "Maximum number of enriched MOTUS event records to output.",
+      "default": 200,
+      "minimum": 1,
+      "maximum": 5000
+    }
+  }
+}

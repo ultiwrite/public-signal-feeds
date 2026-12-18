@@ -1,0 +1,44 @@
+{
+  "title": "SEC Form D Daily Filings Input",
+  "type": "object",
+  "schemaVersion": 1,
+  "properties": {
+    "lookbackDays": {
+      "title": "Lookback Days",
+      "type": "integer",
+      "description": "Number of calendar days back from today (UTC) to search SEC EDGAR Form D / D/A filings.",
+      "default": 2,
+      "minimum": 1,
+      "maximum": 30
+    },
+    "stateFilter": {
+      "title": "State Filter (optional)",
+      "type": "string",
+      "description": "Case-insensitive substring match against issuer state (e.g. TEXAS, CALIFORNIA, NEW YORK).",
+      "default": "",
+      "editor": "textfield"
+    },
+    "industryFilter": {
+      "title": "Industry Group Filter (optional)",
+      "type": "string",
+      "description": "Case-insensitive substring match against SEC Form D industry group (e.g. Technology, Real Estate, Pooled Investment Fund).",
+      "default": "",
+      "editor": "textfield"
+    },
+    "minOfferingUsd": {
+      "title": "Minimum Offering Size (USD)",
+      "type": "number",
+      "description": "Filter for offerings at or above this dollar size (0 includes all / indefinite offerings).",
+      "default": 0,
+      "minimum": 0
+    },
+    "maxFilings": {
+      "title": "Max Parsed Filings",
+      "type": "integer",
+      "description": "Maximum number of primary_doc.xml filings to fetch and return.",
+      "default": 50,
+      "minimum": 1,
+      "maximum": 500
+    }
+  }
+}

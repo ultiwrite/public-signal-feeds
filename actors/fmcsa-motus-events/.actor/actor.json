@@ -1,0 +1,12 @@
+{
+  "actorSpecification": 1,
+  "name": "fmcsa-motus-lapse-and-authority-feed",
+  "title": "FMCSA MOTUS Insurance Suspensions & New Authorities (Post-L&I)",
+  "description": "Pulls daily post-L&I US DOT FMCSA MOTUS 30-day involuntary insurance-cancellation notices and newly active motor carrier operating authorities, enriched with Company Census fleet size (power units), hazmat flag, carrier age, required BIPD coverage, and incumbent insurer from Motus InsHist.",
+  "version": "1.0",
+  "meta": {
+    "templateId": "js-start"
+  },
+  "input": "./input_schema.json",
+  "dockerfile": "./Dockerfile"
+}

@@ -1,0 +1,13 @@
+{
+  "name": "fmcsa-motus-events-actor",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Post-L&I US DOT FMCSA MOTUS insurance suspension & new authority Apify Pay-Per-Event Actor",
+  "main": "src/main.js",
+  "scripts": {
+    "start": "node src/main.js"
+  },
+  "dependencies": {
+    "apify": "^3.2.0"
+  }
+}

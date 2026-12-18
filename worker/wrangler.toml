@@ -1,0 +1,15 @@
+name = "dws-public-signals"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+
+[triggers]
+crons = ["15 */6 * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "dws-public-signals"
+database_id = "b69890fc-8953-4ae6-8f27-bfbeda3f8b68"
+
+[[r2_buckets]]
+binding = "ARCHIVE"
+bucket_name = "dws-public-signals-archive"
