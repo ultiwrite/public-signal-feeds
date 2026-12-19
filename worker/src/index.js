@@ -939,11 +939,18 @@ export default {
       const sku = String(payload.product_sku || "").trim();
       const email = String(payload.buyer_email || "").trim();
       const company = String(payload.company || "").trim().slice(0, 160);
-      const filterSpec = String(payload.filter_spec || "").trim().slice(0, 500);
+      const filterSpec = typeof payload.filter_spec === "string" ? payload.filter_spec.trim().slice(0, 500) : "";
       const notes = String(payload.notes || "").trim().slice(0, 1000);
 
       if (!ALLOWED_SKUS.has(sku) || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
         return jsonResp({ ok: false, error: "invalid_order_fields" }, 400);
+      }
+      if (sku === "custom-backfill-extract-49" && !filterSpec) {
+        return jsonResp({
+          ok: false,
+          error: "backfill_scope_required",
+          message: "Specify the feed, date range, and filter or identifier for the extract.",
+        }, 400);
       }
       const orderId = `ORD-${Date.now()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
       await env.DB.prepare(
@@ -1312,8 +1319,8 @@ MCP JSON-RPC 2.0: ${url.origin}/mcp
                 <input name="company" placeholder="Acme Commercial Insurance" style="width:100%;margin-top:4px" />
               </div>
               <div>
-                <label class="muted">Filters (States, Min Fleet Size, Industry, Min Raise)</label><br />
-                <input name="filter_spec" placeholder="e.g. TX/FL/CA, >=2 trucks OR Tech >=$5M" style="width:100%;margin-top:4px" />
+                <label class="muted">Filters (required for custom backfill: feed, dates, and selection)</label><br />
+                <input name="filter_spec" placeholder="e.g. SEC Form D, 2026-12-01 to 2026-12-15, technology" style="width:100%;margin-top:4px" />
               </div>
             </div>
             <div style="margin-top:12px">
