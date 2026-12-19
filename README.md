@@ -4,6 +4,22 @@
 - **Companion Commercial Conditions Storefront**: https://estcheck.com/
 - **Live Remote MCP Server (No Auth Required for Read/Lookup)**: `https://signals.estcheck.com/mcp`
 
+## Which Nationwide issuer belongs in your file?
+
+Three Ohio insurance filings on December 18, 2026 share the Nationwide name. A name search can put the wrong offering in a diligence file. Match the SEC identifier to your paperwork before ordering a report.
+
+| Issuer and SEC filing | CIK | Amount sold as reported |
+| --- | --- | ---: |
+| [NATIONWIDE PRIVATE PLACEMENT VARIABLE ACCOUNT](https://www.sec.gov/Archives/edgar/data/1135856/000113585626000012/primary_doc.xml) | `1135856` | $10,095,493,733 |
+| [Nationwide BOLI Private Placement Variable Account](https://www.sec.gov/Archives/edgar/data/1343394/000134339426000012/primary_doc.xml) | `1343394` | $6,077,199,862 |
+| [NATIONWIDE PPVUL SEPARATE ACCOUNT 6](https://www.sec.gov/Archives/edgar/data/2047332/000204733226000012/primary_doc.xml) | `2047332` | $5,600,855,831 |
+
+All three filings are **Form D/A amendments**. The amounts describe sales reported for each offering through that amendment. To measure changes, compare the same offering with its prior filing. Counting these totals as new money raised on December 18 would overstate the signal.
+
+**[Order one issuer dossier for $15](https://buy.stripe.com/14A00k2f4g9w47e1Aaak00c?client_reference_id=github_form_da_20261218)** · Enter the matching CIK at checkout. For the BOLI account, use `1343394`. The report covers one issuer. If you only need the filing itself, the SEC links above are free.
+
+## Feed coverage
+
 Continuous, paginated public-record commercial intelligence archived with SHA-256 content-addressed receipts on Cloudflare R2 + D1:
 
 1. **FMCSA MOTUS Post-L&I Carrier Insurance Suspensions, Pending BMC-35 Cancellations & New Authorities**
