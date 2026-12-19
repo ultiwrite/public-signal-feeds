@@ -6,7 +6,7 @@
 
 ## Which Nationwide issuer belongs in your file?
 
-Three Ohio insurance filings on December 18, 2026 share the Nationwide name. A name search can put the wrong offering in a diligence file. Match the SEC identifier to your paperwork before ordering a report.
+Three examples of Ohio insurance filings on December 18, 2026 share the Nationwide name. A name search can put the wrong offering in a diligence file. Match the SEC identifier to your paperwork before ordering a report.
 
 | Issuer and SEC filing | CIK | Amount sold as reported |
 | --- | --- | ---: |
@@ -17,6 +17,23 @@ Three Ohio insurance filings on December 18, 2026 share the Nationwide name. A n
 All three filings are **Form D/A amendments**. The amounts describe sales reported for each offering through that amendment. To measure changes, compare the same offering with its prior filing. Counting these totals as new money raised on December 18 would overstate the signal.
 
 **[Order one issuer dossier for $15](https://buy.stripe.com/14A00k2f4g9w47e1Aaak00c?client_reference_id=github_form_da_20261218)** · Enter the matching CIK at checkout. For the BOLI account, use `1343394`. The report covers one issuer. If you only need the filing itself, the SEC links above are free.
+
+## Check an issuer watchlist locally
+
+Use Node 20+ and a text file of CIKs separated by commas or whitespace. Leading zeros are optional.
+
+```sh
+printf '%s\n' 1135856 1343394 2047332 > issuers.txt
+node cli/dws-signals.mjs watch issuers.txt
+node cli/dws-signals.mjs form-d --industry Insurance > insurance.json
+node cli/dws-signals.mjs watch issuers.txt insurance.json
+```
+
+The first check requests the public sample without sending your CIKs. The second checks a saved extract offline. You can also supply a JSON array of Form D rows. Keep private lists outside version control.
+
+The public sample is limited to 50 rows. On December 18, a 50-row snapshot missed all three examples above even though the database held all three. Treat `absent_from_sample` as unknown. For wider coverage, use a larger saved extract.
+
+Each match links to SEC XML. The command counts each CIK and accession pair once, flags amendments and lists identical normalized names shared across CIKs. A match also includes an optional one-issuer dossier link. No purchase occurs when you run the command.
 
 ## Feed coverage
 
