@@ -19,3 +19,14 @@ test('scope-pending paid record is neither downloadable nor marked fulfilled',as
  const r=await route('/fulfill?session_id=synthetic',env);assert.equal(r.status,409);assert.equal(r.headers.get('cache-control'),'private, no-store');assert.doesNotMatch(await r.text(),/Download CSV/);
  const d=await route('/fulfill/download?token=synthetic',env);assert.equal(d.status,409);assert.equal((await d.json()).error,'backfill_scope_not_verified');
 });
+test('human storefront hides the backfill on each feed and preserves subscriptions',async()=>{
+ const readOnly={DB:{prepare:()=>({bind:()=>({all:async()=>({results:[]})})})}};
+ for(const [path, subscription] of [['/motus','4gMcN69Hw1eC1Z67Yyak00e'],['/form-d','4gM3cwg5U6yW5bidiSak00f']]){
+  const res=await route(path,readOnly);
+  assert.equal(res.status,200);
+  const html=await res.text();
+  assert.doesNotMatch(html,/eVqbJ2bPE0aygU03Iiak00d/);
+  assert.match(html,/Custom extract unavailable/);
+  assert.ok(html.includes(subscription));
+ }
+});
