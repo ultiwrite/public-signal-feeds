@@ -1,4 +1,4 @@
-import worker from "./updated.mjs";
+import worker from "../src/index.js";
 import {DatabaseSync} from "node:sqlite";
 import assert from "node:assert/strict";
 const db=new DatabaseSync(":memory:");
