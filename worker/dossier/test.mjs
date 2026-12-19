@@ -1,0 +1,30 @@
+import worker from "../src/index.js";
+import {DatabaseSync} from "node:sqlite";
+import assert from "node:assert/strict";
+const db=new DatabaseSync(":memory:");
+db.exec(`CREATE TABLE motus_events(usdot_number,legal_name);
+CREATE TABLE motus_pending_cancellations(usdot_number,policy);
+CREATE TABLE form_d_filings(cik,entity_name);
+CREATE TABLE realized_payments(checkout_session_id,fulfillment_token,product_sku,payment_status,refunded_cents,custom_input,fulfilled_at);
+INSERT INTO motus_events VALUES ('12','A'),('13','B'),('14','C');
+INSERT INTO motus_pending_cancellations VALUES (12,'abc');
+INSERT INTO form_d_filings VALUES ('00013','D'),('00021','Issuer'),('31','Duplicate'),('32','Duplicate');
+INSERT INTO realized_payments VALUES ('cs_test_demo','demo','single_entity_dossier_15','paid',0,'entity_target=USDOT 12',null);`);
+const env={DB:{prepare(q){const s=db.prepare(q);return {bind(...args){return {all:()=>({results:s.all(...args)}),first:()=>s.get(...args),run:()=>s.run(...args)}}}}}};
+const call=(p,b)=>worker.fetch(new Request("https://signals.estcheck.com"+p,b?{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(b)}:{}),env);
+for(const [target,expected] of [['USDOT 12',2],['CIK 00013',1],['Issuer',1],['13',0],['Duplicate',0],['Unknown',0],['USDOT 14',1]]){
+ const r=await call('/mcp',{jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'check_dossier_coverage',arguments:{target}}});
+ const out=JSON.parse((await r.json()).result.content[0].text);
+ assert.equal(out.coverage?.length||0,expected);assert.equal(!!out.checkout,!!expected);
+}
+const path='/fulfill/download?token=demo&stream=awards';
+assert.match(await (await call('/fulfill?session_id=cs_test_demo')).text(),/Download JSON/);
+const data=await (await call(path+'&format=json')).json();
+assert.equal(data.count,2);assert(data.rows.every(r=>+r.usdot_number===12));
+assert.match(await (await call(path)).text(),/abc/);
+db.exec("UPDATE realized_payments SET custom_input='entity_target=Unknown',fulfilled_at=NULL");
+assert.equal((await call(path)).status,422);
+assert.equal(db.prepare("select fulfilled_at from realized_payments").get().fulfilled_at,null);
+db.exec("UPDATE realized_payments SET refunded_cents=1500");
+assert.equal((await call(path)).status,403);
+console.log('coverage and fulfillment tests passed');
