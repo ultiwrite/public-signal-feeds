@@ -55,14 +55,22 @@ Continuous, paginated public-record commercial intelligence archived with SHA-25
 - **FMCSA MOTUS Daily Event Feed ($79/month)**: https://buy.stripe.com/4gMcN69Hw1eC1Z67Yyak00e
 - **SEC Form D Daily Private Capital Feed ($99/month)**: https://buy.stripe.com/4gM3cwg5U6yW5bidiSak00f
 
-## Remote MCP Tools (`POST https://signals.estcheck.com/mcp`)
+## Why Claude or ChatGPT Cannot Replace This Server
 
-- `lookup_usdot_motus(usdot)` — Live post-L&I insurance, suspension & authority lookup for any US motor carrier
-- `query_motus_events(event_type, state, min_power_units, limit)`
-- `query_pending_cancellations(state, min_power_units, limit)`
-- `query_form_d_filings(state, industry, min_offering_usd, limit)`
-- `query_federal_awards(state, min_usd, limit)`
-- `get_archive_status()`
+General-purpose AI models cannot independently maintain paginated post-L&I US DOT FMCSA MOTUS Socrata joins (after legacy `li-public.fmcsa.dot.gov` retired on May 14, 2026), track pre-suspension BMC-35 X-dates continuously, or archive SHA-256 content-addressed SEC EDGAR Form D `primary_doc.xml` extracts. Connect this server directly so your AI client queries authoritative, timestamped public records instead of guessing from web snippets.
+
+## Remote MCP Tools, Interactive MCP Apps UI & Prompts (`POST https://signals.estcheck.com/mcp`, v2.1.0)
+
+- **Tools**:
+  - `lookup_usdot_motus(usdot)` — Live post-L&I insurance, suspension & authority lookup for any US motor carrier
+  - `query_motus_events(event_type, state, min_power_units, limit)`
+  - `query_pending_cancellations(state, min_power_units, limit)`
+  - `query_form_d_filings(state, industry, min_offering_usd, limit)`
+  - `query_federal_awards(state, min_usd, limit)`
+  - `check_dossier_coverage(target)`
+  - `get_archive_status()`
+- **MCP Apps Interactive UI** (`resources/list`, `resources/read`, `text/html;profile=mcp-app`): `ui://estcheck/signals-explorer.html` — zero-dependency, empty-CSP inline table explorer with direct $15 Stripe dossier checkout and escalation link to [Ultiwrite Commercial Diligence](https://dwsoffshorepartners.com).
+- **Prompts** (`prompts/list`, `prompts/get`): `verify_motor_carrier_motus`, `audit_sec_form_d_issuer`, `screen_federal_contractor_awards`.
 
 Connect in Claude Code:
 ```bash
