@@ -182,17 +182,25 @@ async function harvestFormDComplete(env, maxNew = 40) {
   const runId = "formd-full-" + Date.now() + "-" + Math.random().toString(36).slice(2,6);
   try {
     const startdt = "2026-12-15", enddt = ymdI(0);
-    // Paginate EFTS index completely (100/page)
+    // Paginate EFTS index per form ("D" and "D/A" separately — SEC EFTS intermittently returns HTTP 500 on comma-joined forms=D,D/A)
     const allHits = [];
     let upTotal = 0;
-    for (let from = 0; from < 600; from += 100) {
-      const r = await fetch("https://efts.sec.gov/LATEST/search-index?forms=D,D/A&dateRange=custom&startdt="+startdt+"&enddt="+enddt+"&from="+from, { headers: { "user-agent": SEC_UA, accept: "application/json" } });
-      if (!r.ok) throw new Error("SEC EFTS HTTP " + r.status);
-      const j = await r.json();
-      if (from === 0) upTotal = Number(j?.hits?.total?.value || 0);
-      const batch = j?.hits?.hits || [];
-      allHits.push(...batch);
-      if (batch.length < 100 || allHits.length >= upTotal) break;
+    for (const formCode of ["D", "D/A"]) {
+      let formTotal = 0;
+      let formCollected = 0;
+      for (let from = 0; from < 600; from += 100) {
+        const r = await fetch("https://efts.sec.gov/LATEST/search-index?forms="+encodeURIComponent(formCode)+"&dateRange=custom&startdt="+startdt+"&enddt="+enddt+"&from="+from, { headers: { "user-agent": SEC_UA, accept: "application/json" } });
+        if (!r.ok) throw new Error("SEC EFTS (" + formCode + ") HTTP " + r.status);
+        const j = await r.json();
+        if (from === 0) {
+          formTotal = Number(j?.hits?.total?.value || 0);
+          upTotal += formTotal;
+        }
+        const batch = j?.hits?.hits || [];
+        allHits.push(...batch);
+        formCollected += batch.length;
+        if (batch.length < 100 || formCollected >= formTotal) break;
+      }
     }
     // Deduplicate unique accession numbers across index
     const uniq = new Map();
