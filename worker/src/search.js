@@ -344,6 +344,7 @@ export async function handleFormDSearch(req, env, url) {
         ok: true,
         stream: "sec_form_d",
         schemaVersion: SEARCH_SCHEMA_VERSION,
+        count: rows.length,
         query: {
           q: common.q || null,
           cik,
@@ -522,6 +523,7 @@ export async function handleMotusSearch(req, env, url) {
       ok: true,
       stream: "fmcsa_motus",
       schemaVersion: SEARCH_SCHEMA_VERSION,
+      count: rows.length,
       query: {
         q: common.q || null,
         usdot,
@@ -657,6 +659,7 @@ export async function handleBmc35Search(req, env, url) {
         ok: true,
         stream: "fmcsa_bmc35_pending",
         schemaVersion: SEARCH_SCHEMA_VERSION,
+        count: rows.length,
         query: {
           q: common.q || null,
           usdot,
@@ -783,6 +786,7 @@ export async function handleAwardsSearch(req, env, url) {
         ok: true,
         stream: "usaspending_awards",
         schemaVersion: SEARCH_SCHEMA_VERSION,
+        count: rows.length,
         query: {
           q: common.q || null,
           award_id: awardId || null,
