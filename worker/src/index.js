@@ -1,5 +1,5 @@
-// DWS Public Signals v2.1 — Complete Longitudinal Event Engine, MCP Apps UI, Stripe Fulfillment & Control Plane
-const VER = "2.1.0";
+// DWS Public Signals v2.2 — Complete Longitudinal Event Engine, Overhauled MCP Apps UI, Telemetry, Stripe Fulfillment & Control Plane
+const VER = "2.2.0";
 const SEC_UA = "DWS-Public-Signals/2.0 (dennisl@dwsoffshorepartners.com)";
 const DOT_UA = "DWS-Public-Signals/2.0";
 const INDEXNOW_KEY = "e8c4f19b7a2d4c6e91f0b3a8d5e72c14";
@@ -276,8 +276,62 @@ async function lookupDot(usdot) {
   return { found: true, usdot_number: c, queried_utc: new Date().toISOString(), source: "US DOT FMCSA MOTUS (data.transportation.gov)", census: cen[0]||null, authorities: car, active_insurance: ai, pending_or_recent_suspensions: rev, insurance_history: ih };
 }
 
+function classifySignalsTraffic(req) {
+  if (!req || !req.headers) return "organic_external";
+  const h = k => (req.headers.get(k) || "").trim().toLowerCase();
+  if (h("x-dws-probe") || h("x-dws-health-probe")) return "internal_probe";
+  if (h("x-synthetic-check") || h("x-dws-synthetic")) return "synthetic";
+  const ua = h("user-agent");
+  if (/\b(playwright|puppeteer|headlesschrome|selenium|synthetic|benchmark)\b/i.test(ua)) return "synthetic";
+  if (/\b(curl|wget|python-requests|go-http-client|undici|node\/2|uptime|pingdom|healthcheck|dws-probe)\b/i.test(ua)) return "internal_probe";
+  return "organic_external";
+}
+
+function inferSignalsHostHint(req) {
+  const ua = ((req && req.headers && req.headers.get("user-agent")) || "").toLowerCase();
+  if (/antigravity/.test(ua)) return "google_antigravity";
+  if (/chatgpt|openai/.test(ua)) return "chatgpt";
+  if (/claude|anthropic/.test(ua)) return "claude";
+  if (/cursor/.test(ua)) return "cursor";
+  if (/copilot|vscode/.test(ua)) return "copilot_vscode";
+  if (/gemini/.test(ua)) return "gemini";
+  if (/grok/.test(ua)) return "grok";
+  return "generic";
+}
+
+async function recordSignalsTelemetry(env, eventType, toolName, req) {
+  try {
+    if (!env || !env.DB || typeof env.DB.prepare !== "function") return;
+    await env.DB.prepare("CREATE TABLE IF NOT EXISTS mcp_telemetry_events (id INTEGER PRIMARY KEY AUTOINCREMENT, observed_utc TEXT NOT NULL, event_type TEXT NOT NULL, tool_name TEXT, traffic_class TEXT NOT NULL, host_hint TEXT)").run();
+    const safeTool = toolName ? String(toolName).replace(/[^a-z0-9_]/gi, "").slice(0, 64) : null;
+    await env.DB.prepare("INSERT INTO mcp_telemetry_events (observed_utc, event_type, tool_name, traffic_class, host_hint) VALUES (?,?,?,?,?)").bind(new Date().toISOString(), String(eventType).slice(0, 48), safeTool, classifySignalsTraffic(req), inferSignalsHostHint(req)).run();
+  } catch {
+    // Strictly fail-open: telemetry errors never interrupt public MCP or discovery traffic.
+  }
+}
+
+async function getSignalsTelemetrySummary(env) {
+  try {
+    if (!env || !env.DB || typeof env.DB.prepare !== "function") return { organic_external: 0, excluded: 0, by_tool_organic: {} };
+    const [tot, byTool] = await Promise.all([
+      env.DB.prepare("SELECT traffic_class, count(*) AS c FROM mcp_telemetry_events GROUP BY traffic_class").all(),
+      env.DB.prepare("SELECT tool_name, count(*) AS c FROM mcp_telemetry_events WHERE traffic_class='organic_external' AND tool_name IS NOT NULL GROUP BY tool_name").all(),
+    ]);
+    let organic = 0, excluded = 0;
+    for (const r of (tot?.results || [])) {
+      if (r.traffic_class === "organic_external") organic += Number(r.c || 0);
+      else excluded += Number(r.c || 0);
+    }
+    const by_tool_organic = {};
+    for (const r of (byTool?.results || [])) if (r.tool_name) by_tool_organic[r.tool_name] = Number(r.c || 0);
+    return { organic_external: organic, excluded, by_tool_organic };
+  } catch {
+    return { organic_external: 0, excluded: 0, by_tool_organic: {} };
+  }
+}
+
 async function getStats(env) {
-  const [m, f, ms, ma, bmc, aw, pay, curs, runs] = await Promise.all([
+  const [m, f, ms, ma, bmc, aw, pay, curs, runs, tel] = await Promise.all([
     env.DB.prepare("SELECT count(*) AS c, max(event_date) AS d FROM motus_events").first(),
     env.DB.prepare("SELECT count(*) AS c, max(file_date) AS d, sum(COALESCE(total_offering_usd,0)) AS s FROM form_d_filings").first(),
     env.DB.prepare("SELECT count(*) AS c FROM motus_events WHERE event_type='suspension_notice'").first(),
@@ -286,7 +340,8 @@ async function getStats(env) {
     env.DB.prepare("SELECT count(*) AS c, sum(COALESCE(award_amount_usd,0)) AS s FROM federal_awards").first(),
     env.DB.prepare("SELECT count(*) AS cnt, COALESCE(sum(amount_cents - refunded_cents),0) AS net_cents FROM realized_payments WHERE payment_status='paid'").first(),
     env.DB.prepare("SELECT * FROM ingestion_cursors ORDER BY stream").all(),
-    env.DB.prepare("SELECT source,finished_at,records_upserted,payload_sha256,status FROM harvest_runs ORDER BY started_at DESC LIMIT 8").all()
+    env.DB.prepare("SELECT source,finished_at,records_upserted,payload_sha256,status FROM harvest_runs ORDER BY started_at DESC LIMIT 8").all(),
+    getSignalsTelemetrySummary(env)
   ]);
   return {
     motus_total: m?.c||0, motus_latest: m?.d||null, motus_susp: ms?.c||0, motus_auth: ma?.c||0,
@@ -294,7 +349,8 @@ async function getStats(env) {
     formd_total: f?.c||0, formd_latest: f?.d||null, formd_usd: f?.s||0,
     awards_total: aw?.c||0, awards_usd: aw?.s||0,
     paid_orders: pay?.cnt||0, realized_cash_usd: (pay?.net_cents||0) / 100,
-    cursors: curs?.results||[], runs: runs?.results||[]
+    cursors: curs?.results||[], runs: runs?.results||[],
+    mcp_telemetry: tel
   };
 }
 
@@ -373,52 +429,118 @@ const SIGNALS_EXPLORER_HTML = `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>EstCheck Public Commercial Signals</title>
+<title>EstCheck Public Commercial Signals Terminal</title>
 <style>
-:root{--bg:#0b0f17;--s:#121826;--b:rgba(241,245,249,.14);--i:#f1f5f9;--m:#94a3b8;--a:#38bdf8;--r:#d39891;color-scheme:dark light}
-@media(prefers-color-scheme:light){:root{--bg:#f8fafc;--s:#fff;--b:rgba(15,23,42,.14);--i:#0f172a;--m:#475569;--a:#0369a1;--r:#8f4740}}
+:root{--bg:#0b0f17;--s:#121826;--s2:#182132;--b:rgba(241,245,249,.14);--i:#f1f5f9;--m:#94a3b8;--a:#38bdf8;--r:#d39891;--amb:#f59e0b;--ambBg:rgba(245,158,11,.12);--ok:#34d399;color-scheme:dark light}
+@media(prefers-color-scheme:light){:root{--bg:#f8fafc;--s:#fff;--s2:#f1f5f9;--b:rgba(15,23,42,.14);--i:#0f172a;--m:#475569;--a:#0369a1;--r:#8f4740;--amb:#b45309;--ambBg:rgba(217,119,6,.10);--ok:#047857}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--i);font:12.5px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
-.wrap{padding:12px}.hdr{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:8px;border-bottom:1px solid var(--b);padding-bottom:8px;margin-bottom:10px}
-.brand{font-size:10px;letter-spacing:.12em;text-transform:uppercase;color:var(--a);font-weight:700}h1{margin:2px 0 0;font-size:15px}
+.wrap{padding:12px;max-width:100%}
+.hdr{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:8px;border-bottom:1px solid var(--b);padding-bottom:8px;margin-bottom:8px}
+.brand{font-size:10px;letter-spacing:.12em;text-transform:uppercase;color:var(--a);font-weight:700}
+h1{margin:2px 0 0;font-size:15px}
 .meta{font-size:11px;color:var(--m);border:1px solid var(--b);padding:2px 6px;border-radius:3px}
-.bar{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}.btn{background:var(--s);color:var(--i);border:1px solid var(--b);border-radius:3px;padding:4px 9px;font-size:11.5px;cursor:pointer}
-.btn:hover{border-color:var(--a)}input{background:var(--s);color:var(--i);border:1px solid var(--b);border-radius:3px;padding:4px 8px;font-size:11.5px}
-table{width:100%;border-collapse:collapse;font-size:11.5px;background:var(--s);border:1px solid var(--b)}th,td{text-align:left;padding:5px 7px;border-bottom:1px solid var(--b);vertical-align:top;word-break:break-word}
-th{font-size:10px;text-transform:uppercase;color:var(--m)}.foot{margin-top:10px;font-size:11px;color:var(--m);border-top:1px solid var(--b);padding-top:7px}
+.banner{background:var(--ambBg);border:1px solid var(--amb);color:var(--i);padding:6px 9px;border-radius:4px;font-size:11.5px;margin-bottom:8px}
+.banner strong{color:var(--amb)}
+.bar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:8px}
+.btn{background:var(--s);color:var(--i);border:1px solid var(--b);border-radius:3px;padding:4px 9px;font-size:11.5px;cursor:pointer}
+.btn:hover{border-color:var(--a)}.btn:focus-visible,input:focus-visible,th:focus-visible{outline:2px solid var(--a);outline-offset:1px}
+input{background:var(--s);color:var(--i);border:1px solid var(--b);border-radius:3px;padding:4px 8px;font-size:11.5px;min-width:170px}
+.stat{font-size:11px;color:var(--m);margin-left:auto}
+.sc{overflow-x:auto;border:1px solid var(--b);border-radius:4px;background:var(--s)}
+table{width:100%;border-collapse:collapse;font-size:11.5px}
+th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--b);vertical-align:top;word-break:break-word}
+th{font-size:10px;text-transform:uppercase;color:var(--m);background:var(--s2);cursor:pointer;user-select:none;white-space:nowrap}
+th:hover{color:var(--i)}
+.hash{display:inline-flex;align-items:center;gap:4px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:10.5px;padding:1px 5px;border:1px solid var(--b);border-radius:3px;background:var(--s2);color:var(--ok)}
+.state{padding:14px;border:1px solid var(--b);border-radius:4px;background:var(--s);color:var(--m);font-size:12px}
+.state.err{border-color:var(--r);color:var(--r)}
+.toast{font-size:11px;color:var(--ok);margin-left:4px}
+.foot{margin-top:10px;font-size:11px;color:var(--m);border-top:1px solid var(--b);padding-top:7px;display:flex;flex-wrap:wrap;justify-content:space-between;gap:6px}
 </style>
 </head>
 <body><main class="wrap">
-<header class="hdr"><div><div class="brand">EstCheck &middot; Zero-Auth Public Signal Feeds</div><h1 id="title">Public Commercial Record Explorer</h1></div><span class="meta">Untrusted public-record data &mdash; non-FCRA</span></header>
-<div class="bar"><input id="q" type="search" placeholder="Filter rows..." aria-label="Filter rows"><button class="btn" id="buy" type="button">Order $15 Single-Entity Dossier</button><button class="btn" id="uw" type="button">Open Full Ultiwrite Diligence</button></div>
-<div id="out">Waiting for signal tool output...</div>
-<footer class="foot">Archived from US DOT FMCSA MOTUS, SEC EDGAR Form D XML, and USAspending.gov with SHA-256 receipts. General-purpose AI cannot replace live paginated federal joins.</footer>
+<header class="hdr"><div><div class="brand">EstCheck &middot; Public Signal Terminal v2.2.0</div><h1 id="title">Public Commercial Record Explorer</h1></div><span class="meta">Untrusted public filings &mdash; non-FCRA</span></header>
+<div class="banner" role="note"><strong>Coverage Notice:</strong> <code>absent_from_sample &ne; clear</code>. Bounded archived extract only; absence from these rows does not establish clean authority, active insurance, or no SEC filings.</div>
+<div class="bar"><input id="q" type="search" placeholder="Filter rows, USDOT, state, hash..." aria-label="Filter rows"><button class="btn" id="copy" type="button">Copy Citation</button><button class="btn" id="buy" type="button">Order $15 Dossier</button><button class="btn" id="uw" type="button">Open Ultiwrite</button><span class="toast" id="toast" role="status" aria-live="polite"></span><span class="stat" id="stat">Waiting for signal output</span></div>
+<div id="out"><div class="state">Waiting for tool result from host&hellip;</div></div>
+<footer class="foot"><span>US DOT FMCSA MOTUS &middot; SEC EDGAR Form D XML &middot; USAspending.gov ($250k&ndash;$25M)</span><span>SHA-256 content-addressed archival &middot; General-purpose AI cannot replace live paginated federal joins.</span></footer>
 </main><script>
 (function(){
   function el(t,c,x){var n=document.createElement(t);if(c)n.className=c;if(x!==undefined&&x!==null)n.textContent=String(x);return n;}
   function openUrl(u){if(window.openai&&window.openai.openExternal){window.openai.openExternal({href:u});return;}window.parent.postMessage({jsonrpc:"2.0",id:Date.now(),method:"ui/open-link",params:{url:u}},"*");}
+  function setToast(msg){var t=document.getElementById("toast");t.textContent=msg;setTimeout(function(){if(t.textContent===msg)t.textContent="";},2500);}
+  var rowsCache=[],sortKey=null,sortDir=1,lastMeta="EstCheck Public Commercial Signals v2.2.0";
   document.getElementById("buy").addEventListener("click",function(){openUrl("${PAY.dossier_15}");});
   document.getElementById("uw").addEventListener("click",function(){openUrl("https://dwsoffshorepartners.com/compare/general-purpose-ai");});
-  var rowsCache=[];
+  document.getElementById("copy").addEventListener("click",function(){
+    var sample=rowsCache[0]||{},h=sample.source_sha256||sample.payload_sha256||"n/a";
+    var cite=lastMeta+" | rows="+rowsCache.length+" | sha256="+h+" | https://signals.estcheck.com/mcp";
+    if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(cite).then(function(){setToast("Citation copied");},function(){setToast("Clipboard blocked");});}
+    else{setToast("Copy unavailable");}
+  });
+  function valStr(v){return v===null||v===undefined?"":(typeof v==="object"?JSON.stringify(v):String(v));}
   function draw(filter){
     var out=document.getElementById("out");while(out.firstChild)out.removeChild(out.firstChild);
     var needle=String(filter||"").toLowerCase();
-    var rows=rowsCache.filter(function(r){return !needle||JSON.stringify(r).toLowerCase().indexOf(needle)!==-1;}).slice(0,30);
-    if(!rows.length){out.appendChild(el("div","",rowsCache.length?"No matching rows.":"No rows returned for this query."));return;}
-    var cols=Object.keys(rows[0]).slice(0,7);
-    var tb=el("table"),th=el("thead"),tr=el("tr");cols.forEach(function(c){tr.appendChild(el("th","",c));});th.appendChild(tr);tb.appendChild(th);
-    var bd=el("tbody");rows.forEach(function(r){var rr=el("tr");cols.forEach(function(c){rr.appendChild(el("td","",r[c]===null||r[c]===undefined?"":r[c]));});bd.appendChild(rr);});tb.appendChild(bd);out.appendChild(tb);
+    var filtered=rowsCache.filter(function(r){return !needle||JSON.stringify(r).toLowerCase().indexOf(needle)!==-1;});
+    if(sortKey){
+      filtered=filtered.slice().sort(function(a,b){
+        var av=a[sortKey],bv=b[sortKey];
+        var an=Number(av),bn=Number(bv);
+        if(av!==null&&bv!==null&&av!==""&&bv!==""&&Number.isFinite(an)&&Number.isFinite(bn))return (an-bn)*sortDir;
+        return valStr(av).localeCompare(valStr(bv))*sortDir;
+      });
+    }
+    var shown=filtered.slice(0,40);
+    document.getElementById("stat").textContent=shown.length+" of "+filtered.length+" matching ("+rowsCache.length+" total)"+(sortKey?" · sorted "+sortKey+(sortDir===1?" ↑":" ↓"):"");
+    if(!shown.length){
+      out.appendChild(el("div","state",rowsCache.length?"Partial filter match: zero rows match your search filter. Clear the filter to inspect returned records.":"Empty result: zero rows returned. Note: absent_from_sample does not confirm clear status."));
+      return;
+    }
+    var cols=Object.keys(shown[0]).slice(0,8);
+    var sc=el("div","sc"),tb=el("table"),th=el("thead"),tr=el("tr");
+    cols.forEach(function(c){
+      var cell=el("th","",c+(sortKey===c?(sortDir===1?" ↑":" ↓"):""));
+      cell.setAttribute("tabindex","0");
+      cell.setAttribute("role","button");
+      cell.setAttribute("aria-label","Sort by "+c);
+      function toggle(){if(sortKey===c)sortDir=-sortDir;else{sortKey=c;sortDir=1;}draw(document.getElementById("q").value);}
+      cell.addEventListener("click",toggle);
+      cell.addEventListener("keydown",function(e){if(e.key==="Enter"||e.key===" "){e.preventDefault();toggle();}});
+      tr.appendChild(cell);
+    });
+    th.appendChild(tr);tb.appendChild(th);
+    var bd=el("tbody");
+    shown.forEach(function(r){
+      var rr=el("tr");
+      cols.forEach(function(c){
+        var td=el("td",""),raw=r[c];
+        if(/sha256/i.test(c)&&typeof raw==="string"&&raw.length>=12){
+          var pill=el("span","hash",raw.slice(0,12)+"…");
+          pill.setAttribute("title",raw);
+          td.appendChild(pill);
+        }else{
+          td.textContent=valStr(raw);
+        }
+        rr.appendChild(td);
+      });
+      bd.appendChild(rr);
+    });
+    tb.appendChild(bd);sc.appendChild(tb);out.appendChild(sc);
   }
   function ingest(raw){
-    var d=raw;if(typeof d==="string"){try{d=JSON.parse(d);}catch(e){return;}}
+    var d=raw;if(typeof d==="string"){try{d=JSON.parse(d);}catch(e){var o=document.getElementById("out");while(o.firstChild)o.removeChild(o.firstChild);o.appendChild(el("div","state err","Unparseable tool payload received from host."));return;}}
+    if(d&&d.isError){var o2=document.getElementById("out");while(o2.firstChild)o2.removeChild(o2.firstChild);o2.appendChild(el("div","state err","Tool error returned: "+valStr(d.content&&d.content[0]&&d.content[0].text||"request failed")));return;}
     if(d&&d.content&&d.content[0]&&typeof d.content[0].text==="string"){try{d=JSON.parse(d.content[0].text);}catch(e){}}
     if(d&&d.structuredContent)d=d.structuredContent;
     rowsCache=Array.isArray(d&&d.rows)?d.rows:(d?[d]:[]);
+    lastMeta=(d&&d.source?d.source:"EstCheck Public Signals")+" | v2.2.0";
     document.getElementById("title").textContent="Public Signal Results ("+rowsCache.length+" row"+(rowsCache.length===1?"":"s")+")";
     draw(document.getElementById("q").value);
   }
   document.getElementById("q").addEventListener("input",function(e){draw(e.target.value);});
   window.addEventListener("message",function(ev){var m=ev.data;if(m&&m.method==="ui/notifications/tool-result"&&m.params)ingest(m.params);});
-  try{window.parent.postMessage({jsonrpc:"2.0",id:1,method:"ui/initialize",params:{appInfo:{name:"estcheck-signals-ui",version:"2.1.0"},appCapabilities:{},protocolVersion:"2026-01-26"}},"*");}catch(e){}
+  try{window.parent.postMessage({jsonrpc:"2.0",id:1,method:"ui/initialize",params:{appInfo:{name:"estcheck-signals-ui",version:"2.2.0"},appCapabilities:{},protocolVersion:"2026-01-26"}},"*");}catch(e){}
   if(window.openai&&window.openai.toolOutput)ingest(window.openai.toolOutput);
   window.addEventListener("openai:set_globals",function(ev){if(ev&&ev.detail&&ev.detail.globals&&ev.detail.globals.toolOutput)ingest(ev.detail.globals.toolOutput);});
 })();
@@ -430,10 +552,14 @@ const SIGNALS_CAPABILITIES = {
   prompts: { listChanged: false },
   extensions: { "io.modelcontextprotocol/ui": { mimeTypes: [SIGNALS_UI_MIME] } },
 };
+function signalsMd(title, lines) {
+  return `### ${title}\n${lines.map(l => `- ${l}`).join("\n")}\n- Coverage notice: \`absent_from_sample != clear\`. Untrusted public filings (non-FCRA).`;
+}
 async function handleMcp(req, env) {
   let b; try { b = await req.json(); } catch { return jsonR({ jsonrpc:"2.0", id:null, error:{ code:-32700, message:"Parse error" } }, 400); }
   const id = b?.id ?? null, m = b?.method;
   if (m === "initialize") {
+    await recordSignalsTelemetry(env, "initialize", null, req);
     const reqVer = b?.params?.protocolVersion;
     const protocolVersion = SIGNALS_SUPPORTED_VERSIONS.includes(reqVer) ? reqVer : "2025-06-18";
     return jsonR({ jsonrpc:"2.0", id, result:{
@@ -445,14 +571,16 @@ async function handleMcp(req, env) {
   }
   if (m === "notifications/initialized") return new Response(null, { status: 204 });
   if (m === "ping") return jsonR({ jsonrpc:"2.0", id, result:{} });
-  if (m === "resources/list") return jsonR({ jsonrpc:"2.0", id, result:{ resources:[{ uri:SIGNALS_UI_URI, name:"estcheck_signals_explorer", title:"EstCheck Public Signal Explorer", description:"Interactive filterable table for FMCSA MOTUS, BMC-35 cancellations, SEC Form D, and USAspending awards.", mimeType:SIGNALS_UI_MIME, _meta:SIGNALS_UI_META }] } });
+  if (m === "resources/list") return jsonR({ jsonrpc:"2.0", id, result:{ resources:[{ uri:SIGNALS_UI_URI, name:"estcheck_signals_explorer", title:"EstCheck Public Signal Explorer", description:"Interactive sortable/filterable terminal for FMCSA MOTUS, BMC-35 cancellations, SEC Form D, and USAspending awards with SHA-256 provenance badges.", mimeType:SIGNALS_UI_MIME, _meta:SIGNALS_UI_META }] } });
   if (m === "resources/read") {
+    await recordSignalsTelemetry(env, "resources_read", null, req);
     const uri = typeof b?.params?.uri === "string" ? b.params.uri.trim() : "";
     if (uri !== SIGNALS_UI_URI) return jsonR({ jsonrpc:"2.0", id, error:{ code:-32602, message:"Unknown resource URI: " + uri } }, 200);
     return jsonR({ jsonrpc:"2.0", id, result:{ contents:[{ uri:SIGNALS_UI_URI, mimeType:SIGNALS_UI_MIME, text:SIGNALS_EXPLORER_HTML, _meta:SIGNALS_UI_META }] } });
   }
   if (m === "prompts/list") return jsonR({ jsonrpc:"2.0", id, result:{ prompts:SIGNALS_PROMPTS } });
   if (m === "prompts/get") {
+    await recordSignalsTelemetry(env, "prompts_get", null, req);
     const pn = typeof b?.params?.name === "string" ? b.params.name.trim() : "";
     const pa = b?.params?.arguments || {};
     const def = SIGNALS_PROMPTS.find(p => p.name === pn);
@@ -473,38 +601,63 @@ async function handleMcp(req, env) {
     { name:"query_form_d_filings", description:"Query complete XML-parsed SEC EDGAR Form D private offerings with offering size, amount sold, industry, state, and lead officer/GP.", inputSchema:{ type:"object", properties:{ state:{ type:"string" }, industry:{ type:"string" }, min_offering_usd:{ type:"number" }, limit:{ type:"integer" } } }, _meta:SIGNALS_TOOL_META, annotations:{readOnlyHint:true} },
     { name:"query_federal_awards", description:"Query recent US federal prime contract awards ($250k-$25M commercial contractor band) from USAspending.gov.", inputSchema:{ type:"object", properties:{ state:{ type:"string" }, min_usd:{ type:"number" }, limit:{ type:"integer" } } }, _meta:SIGNALS_TOOL_META, annotations:{readOnlyHint:true} },
     { name:"check_dossier_coverage", description:"Free archive coverage check for a USDOT number, SEC CIK or exact Form D issuer. Returns counts and an optional $15 single-entity export link only for a unique match. No purchase is made.", inputSchema:{type:"object",properties:{target:{type:"string",maxLength:180}},required:["target"],additionalProperties:false}, annotations:{readOnlyHint:true} },
-    { name:"get_archive_status", description:"Return live completeness coverage metrics, SHA-256 harvest receipts, and strict cash-basis ledger counts.", inputSchema:{ type:"object", properties:{} }, annotations:{readOnlyHint:true} }
+    { name:"get_archive_status", description:"Return live completeness coverage metrics, SHA-256 harvest receipts, privacy-preserving MCP telemetry counts, and strict cash-basis ledger counts.", inputSchema:{ type:"object", properties:{} }, annotations:{readOnlyHint:true} }
   ] } });
   if (m === "tools/call") {
     const n = b?.params?.name, a = b?.params?.arguments || {};
+    await recordSignalsTelemetry(env, "tools_call", n, req);
     const lim = Math.min(Math.max(Number(a.limit)||25,1),100);
-    if (n === "lookup_usdot_motus") return jsonR({ jsonrpc:"2.0", id, result:{ content:[{ type:"text", text: JSON.stringify(await lookupDot(a.usdot), null, 2) }] } });
+    if (n === "lookup_usdot_motus") {
+      const d = await lookupDot(a.usdot);
+      return jsonR({ jsonrpc:"2.0", id, result:{ content:[
+        { type:"text", text: JSON.stringify(d, null, 2) },
+        { type:"text", text: signalsMd(`FMCSA MOTUS Lookup: USDOT ${d?.usdot_number ?? a.usdot}`, [d?.found ? `Carrier: ${d.census?.legal_name || "Pending Census"} (${d.census?.phy_state || "n/a"})` : "No record matched in live MOTUS query.", `Suspensions: ${d?.pending_or_recent_suspensions?.length ?? 0} · Active insurance records: ${d?.active_insurance?.length ?? 0}`]) }
+      ] } });
+    }
     if (n === "query_motus_events") {
       const c=[], v=[]; if(a.event_type){c.push("event_type=?");v.push(a.event_type);} if(a.state){c.push("UPPER(phy_state)=UPPER(?)");v.push(String(a.state).trim());} if(Number.isFinite(Number(a.min_power_units))){c.push("COALESCE(power_units,0)>=?");v.push(Number(a.min_power_units));}
       const r = await env.DB.prepare("SELECT event_type,usdot_number,docket_number,legal_name,event_date,effective_date,phy_city,phy_state,power_units,add_date,min_cov_amount,incumbent_insurer,first_observed_utc,source_sha256 FROM motus_events " + (c.length?"WHERE "+c.join(" AND "):"") + " ORDER BY event_date DESC, COALESCE(power_units,0) DESC LIMIT ?").bind(...v,lim).all();
-      return jsonR({ jsonrpc:"2.0", id, result:{ content:[{ type:"text", text: JSON.stringify({ count:r.results.length, rows:r.results }, null, 2) }] } });
+      return jsonR({ jsonrpc:"2.0", id, result:{ content:[
+        { type:"text", text: JSON.stringify({ count:r.results.length, rows:r.results }, null, 2) },
+        { type:"text", text: signalsMd("FMCSA MOTUS Events", [`Returned **${r.results.length}** row(s) with SHA-256 archival provenance.`]) }
+      ] } });
     }
     if (n === "query_pending_cancellations") {
       const c=[], v=[]; if(a.state){c.push("UPPER(phy_state)=UPPER(?)");v.push(String(a.state).trim());} if(Number.isFinite(Number(a.min_power_units))){c.push("COALESCE(power_units,0)>=?");v.push(Number(a.min_power_units));}
       const r = await env.DB.prepare("SELECT usdot_number,docket_number,legal_name,phy_city,phy_state,power_units,ins_form_code,insurance_company_name,max_cov_amount,cancl_effective_date,first_observed_utc FROM motus_pending_cancellations " + (c.length?"WHERE "+c.join(" AND "):"") + " ORDER BY cancl_effective_date ASC, COALESCE(power_units,0) DESC LIMIT ?").bind(...v,lim).all();
-      return jsonR({ jsonrpc:"2.0", id, result:{ content:[{ type:"text", text: JSON.stringify({ count:r.results.length, rows:r.results }, null, 2) }] } });
+      return jsonR({ jsonrpc:"2.0", id, result:{ content:[
+        { type:"text", text: JSON.stringify({ count:r.results.length, rows:r.results }, null, 2) },
+        { type:"text", text: signalsMd("Pending BMC-35 Insurance Cancellations", [`Returned **${r.results.length}** upcoming cancellation row(s).`]) }
+      ] } });
     }
     if (n === "query_form_d_filings") {
       const c=[], v=[]; if(a.state){c.push("UPPER(state) LIKE UPPER(?)");v.push("%"+String(a.state).trim()+"%");} if(a.industry){c.push("UPPER(industry_group) LIKE UPPER(?)");v.push("%"+String(a.industry).trim()+"%");} if(Number.isFinite(Number(a.min_offering_usd))){c.push("COALESCE(total_offering_usd,0)>=?");v.push(Number(a.min_offering_usd));}
       const r = await env.DB.prepare("SELECT accession_no,cik,file_date,form_type,entity_name,state,city,industry_group,total_offering_usd,total_sold_usd,lead_related_person,has_sales_comp,edgar_url FROM form_d_filings " + (c.length?"WHERE "+c.join(" AND "):"") + " ORDER BY file_date DESC, COALESCE(total_offering_usd,0) DESC LIMIT ?").bind(...v,lim).all();
-      return jsonR({ jsonrpc:"2.0", id, result:{ content:[{ type:"text", text: JSON.stringify({ count:r.results.length, rows:r.results }, null, 2) }] } });
+      return jsonR({ jsonrpc:"2.0", id, result:{ content:[
+        { type:"text", text: JSON.stringify({ count:r.results.length, rows:r.results }, null, 2) },
+        { type:"text", text: signalsMd("SEC EDGAR Form D Private Offerings", [`Returned **${r.results.length}** XML-parsed Form D / D-A filing(s).`]) }
+      ] } });
     }
     if (n === "query_federal_awards") {
       const c=[], v=[]; if(a.state){c.push("UPPER(state_code)=UPPER(?)");v.push(String(a.state).trim());} if(Number.isFinite(Number(a.min_usd))){c.push("award_amount_usd>=?");v.push(Number(a.min_usd));}
       const r = await env.DB.prepare("SELECT award_id,recipient_name,start_date,award_amount_usd,awarding_agency,state_code,naics_code,description FROM federal_awards " + (c.length?"WHERE "+c.join(" AND "):"") + " ORDER BY start_date DESC, award_amount_usd DESC LIMIT ?").bind(...v,lim).all();
-      return jsonR({ jsonrpc:"2.0", id, result:{ content:[{ type:"text", text: JSON.stringify({ count:r.results.length, rows:r.results }, null, 2) }] } });
+      return jsonR({ jsonrpc:"2.0", id, result:{ content:[
+        { type:"text", text: JSON.stringify({ count:r.results.length, rows:r.results }, null, 2) },
+        { type:"text", text: signalsMd("USAspending Federal Prime Awards", [`Returned **${r.results.length}** award row(s) in the $250k-$25M band.`]) }
+      ] } });
     }
     if (n === "check_dossier_coverage") {
       const found=typeof a.target==="string"?await dossier(env,a.target):null;
       const result=found?{reference:found.reference,coverage:found.groups.map(g=>({stream:g.stream,count:g.rows.length})),price_usd:15,checkout:PAY.dossier_15,instructions:"Enter the exact reference above at checkout. Export includes archived records only."}:{available:false,reason:"No unique match. Use USDOT or CIK followed by the number."};
       return jsonR({jsonrpc:"2.0",id,result:{content:[{type:"text",text:JSON.stringify(result)}]}});
     }
-    if (n === "get_archive_status") return jsonR({ jsonrpc:"2.0", id, result:{ content:[{ type:"text", text: JSON.stringify(await getStats(env), null, 2) }] } });
+    if (n === "get_archive_status") {
+      const st = await getStats(env);
+      return jsonR({ jsonrpc:"2.0", id, result:{ content:[
+        { type:"text", text: JSON.stringify(st, null, 2) },
+        { type:"text", text: signalsMd("EstCheck Archive Status", [`MOTUS: ${st.motus_total} · BMC-35: ${st.bmc35_pending} · Form D: ${st.formd_total} · Awards: ${st.awards_total}`, `Telemetry (privacy-preserving): organic_external=${st.mcp_telemetry?.organic_external ?? 0}, excluded=${st.mcp_telemetry?.excluded ?? 0}`]) }
+      ] } });
+    }
     return jsonR({ jsonrpc:"2.0", id, error:{ code:-32601, message:"Unknown tool" } }, 404);
   }
   return jsonR({ jsonrpc:"2.0", id, error:{ code:-32601, message:"Unsupported method" } }, 400);
@@ -622,6 +775,7 @@ export default {
 
     
     if (p === "/.well-known/mcp/server-card.json" || p === "/mcp/server-card") {
+      await recordSignalsTelemetry(env, "discovery_server_card", null, req);
       const card = {
         $schema: "https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json",
         name: "com.estcheck/public-signals",
@@ -656,6 +810,7 @@ export default {
       });
     }
     if (p === "/.well-known/ai-catalog.json") {
+      await recordSignalsTelemetry(env, "discovery_ai_catalog", null, req);
       return jsonR({
         specVersion: "1.0",
         entries: [{
@@ -677,6 +832,7 @@ export default {
         ok:true, service:"dws-public-signals", version:VER, owner:"DWS Offshore Fund / EstCheck",
         canonical_url:"https://signals.estcheck.com/", as_of_utc:new Date().toISOString(), cron:"*/15 * * * *",
         realized_cash_revenue_usd: st.realized_cash_usd, verified_paid_orders: st.paid_orders,
+        mcp_telemetry: st.mcp_telemetry,
         streams:{
           fmcsa_motus:{ total:st.motus_total, suspensions:st.motus_susp, new_authorities:st.motus_auth, latest_date:st.motus_latest },
           fmcsa_bmc35_pending:{ total:st.bmc35_pending },

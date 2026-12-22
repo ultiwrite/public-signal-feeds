@@ -59,7 +59,7 @@ Continuous, paginated public-record commercial intelligence archived with SHA-25
 
 General-purpose AI models cannot independently maintain paginated post-L&I US DOT FMCSA MOTUS Socrata joins (after legacy `li-public.fmcsa.dot.gov` retired on May 14, 2026), track pre-suspension BMC-35 X-dates continuously, or archive SHA-256 content-addressed SEC EDGAR Form D `primary_doc.xml` extracts. Connect this server directly so your AI client queries authoritative, timestamped public records instead of guessing from web snippets.
 
-## Remote MCP Tools, Interactive MCP Apps UI & Prompts (`POST https://signals.estcheck.com/mcp`, v2.1.0)
+## Remote MCP Tools, Interactive MCP Apps UI & Prompts (`POST https://signals.estcheck.com/mcp`, v2.2.0)
 
 - **Tools**:
   - `lookup_usdot_motus(usdot)` — Live post-L&I insurance, suspension & authority lookup for any US motor carrier

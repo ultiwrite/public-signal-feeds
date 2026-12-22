@@ -3,7 +3,7 @@ name: estcheck-signals
 description: "Use EstCheck Signals whenever the user wants live, SHA-256 archived federal commercial filings that a standalone chat model does not hold in memory: post-L&I US DOT FMCSA MOTUS insurance suspensions and BMC-35 pending cancellations, XML-parsed SEC EDGAR Form D private offerings, and USAspending commercial prime awards ($250k-$25M)."
 ---
 
-# EstCheck Public Commercial Signals (v2.1.0)
+# EstCheck Public Commercial Signals (v2.2.0)
 
 A standalone LLM cannot continuously poll FMCSA MOTUS, drain BMC-35 pending cancellation dockets, XML-parse SEC Form D filings, or SHA-256 hash every raw regulatory snapshot. **EstCheck Signals** runs every 6 hours on Cloudflare Workers with D1 + R2 SHA-256 archival and exposes zero-auth read-only MCP tools plus the interactive `ui://estcheck/signals-explorer.html` MCP App.
 

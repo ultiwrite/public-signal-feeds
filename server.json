@@ -3,7 +3,7 @@
   "name": "com.estcheck/public-signals",
   "title": "EstCheck Public Commercial Signals",
   "description": "Live FMCSA MOTUS/BMC-35 cancellations, SEC Form D & USAspending signals MCP with interactive UI.",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "websiteUrl": "https://signals.estcheck.com/",
   "repository": {
     "url": "https://github.com/ultiwrite/public-signal-feeds",
