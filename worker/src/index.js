@@ -1,5 +1,12 @@
-// DWS Public Signals v2.2 — Complete Longitudinal Event Engine, Overhauled MCP Apps UI, Telemetry, Stripe Fulfillment & Control Plane
-const VER = "2.2.0";
+// DWS Public Signals v2.3 — Complete Longitudinal Event Engine, Indexed Historical Search API, Overhauled MCP Apps UI, Telemetry, Stripe Fulfillment & Control Plane
+import {
+  SEARCH_SCHEMA_VERSION,
+  handleAwardsSearch,
+  handleBmc35Search,
+  handleFormDSearch,
+  handleMotusSearch,
+} from "./search.js";
+const VER = "2.3.0";
 const SEC_UA = "DWS-Public-Signals/2.0 (dennisl@dwsoffshorepartners.com)";
 const DOT_UA = "DWS-Public-Signals/2.0";
 const INDEXNOW_KEY = "e8c4f19b7a2d4c6e91f0b3a8d5e72c14";
@@ -829,10 +836,16 @@ export default {
     if (p === "/api/status") {
       const st = await getStats(env);
       return jsonR({
-        ok:true, service:"dws-public-signals", version:VER, owner:"DWS Offshore Fund / EstCheck",
-        canonical_url:"https://signals.estcheck.com/", as_of_utc:new Date().toISOString(), cron:"*/15 * * * *",
+        ok:true, service:"dws-public-signals", version:VER, search_schema_version:SEARCH_SCHEMA_VERSION, owner:"DWS Offshore Fund / EstCheck",
+        canonical_url:"https://signals.estcheck.com/", as_of_utc:new Date().toISOString(), cron:"15 */6 * * *",
         realized_cash_revenue_usd: st.realized_cash_usd, verified_paid_orders: st.paid_orders,
         mcp_telemetry: st.mcp_telemetry,
+        search_endpoints: {
+          form_d: "/api/form-d/search",
+          motus: "/api/motus/search",
+          bmc35: "/api/bmc35/search",
+          awards: "/api/awards/search",
+        },
         streams:{
           fmcsa_motus:{ total:st.motus_total, suspensions:st.motus_susp, new_authorities:st.motus_auth, latest_date:st.motus_latest },
           fmcsa_bmc35_pending:{ total:st.bmc35_pending },
@@ -843,17 +856,22 @@ export default {
       });
     }
 
+    if (p === "/api/form-d/search" && req.method === "GET") return handleFormDSearch(req, env, u);
+    if (p === "/api/motus/search" && req.method === "GET") return handleMotusSearch(req, env, u);
+    if (p === "/api/bmc35/search" && req.method === "GET") return handleBmc35Search(req, env, u);
+    if (p === "/api/awards/search" && req.method === "GET") return handleAwardsSearch(req, env, u);
+
     if (p === "/api/motus/sample.json" || p === "/api/motus/sample.csv") {
       const st = (u.searchParams.get("state")||"").trim().toUpperCase(), tp = (u.searchParams.get("type")||"").trim();
       const c=[], v=[]; if(/^[A-Z]{2}$/.test(st)){c.push("phy_state=?");v.push(st);} if(tp==="suspension_notice"||tp==="new_authority"){c.push("event_type=?");v.push(tp);}
       const rows = (await env.DB.prepare("SELECT event_type,usdot_number,docket_number,legal_name,op_auth_type,event_date,effective_date,event_desc,phy_city,phy_state,phy_zip,power_units,total_drivers,add_date,hm_ind,min_cov_amount,bipd_file,incumbent_insurer,cancl_effective_date,undeliverable_mail,first_observed_utc,source_sha256 FROM motus_events " + (c.length?"WHERE "+c.join(" AND "):"") + " ORDER BY event_date DESC, COALESCE(power_units,0) DESC LIMIT 50").bind(...v).all()).results;
-      if (p.endsWith(".json")) return jsonR({ notice:"Official US DOT FMCSA MOTUS extract. Personal phones/emails omitted for TCPA hygiene. Not for FCRA eligibility.", generated_utc:new Date().toISOString(), count:rows.length, rows });
+      if (p.endsWith(".json")) return jsonR({ isSample:true, sampleLimit:50, searchEndpoint:"/api/motus/search", notice:"Bounded 50-row demonstration sample of US DOT FMCSA MOTUS archive. For production entity search use /api/motus/search. Personal phones/emails omitted for TCPA hygiene. Not for FCRA eligibility.", generated_utc:new Date().toISOString(), count:rows.length, rows });
       const cols = ["event_type","usdot_number","docket_number","legal_name","op_auth_type","event_date","effective_date","event_desc","phy_city","phy_state","phy_zip","power_units","total_drivers","add_date","hm_ind","min_cov_amount","bipd_file","incumbent_insurer","cancl_effective_date","undeliverable_mail","first_observed_utc","source_sha256"];
       return new Response([cols.join(","), ...rows.map(r => cols.map(k => csv(r[k])).join(","))].join("\n"), { headers:{ "content-type":"text/csv; charset=utf-8", "content-disposition":'attachment; filename="dws-fmcsa-motus-' + ymdI(0) + '.csv"' } });
     }
     if (p === "/api/bmc35/sample.json" || p === "/api/bmc35/sample.csv") {
       const rows = (await env.DB.prepare("SELECT usdot_number,docket_number,legal_name,phy_city,phy_state,phy_zip,power_units,add_date,hm_ind,ins_form_code,ins_type_desc,insurance_company_name,max_cov_amount,effective_date,cancl_effective_date,first_observed_utc,source_sha256 FROM motus_pending_cancellations ORDER BY cancl_effective_date ASC, COALESCE(power_units,0) DESC LIMIT 50").all()).results;
-      if (p.endsWith(".json")) return jsonR({ notice:"Official US DOT FMCSA MOTUS pending BMC-35 cancellations.", count:rows.length, rows });
+      if (p.endsWith(".json")) return jsonR({ isSample:true, sampleLimit:50, searchEndpoint:"/api/bmc35/search", notice:"Bounded 50-row demonstration sample of US DOT FMCSA MOTUS pending BMC-35 cancellations. For production entity search use /api/bmc35/search.", count:rows.length, rows });
       const cols = ["usdot_number","docket_number","legal_name","phy_city","phy_state","phy_zip","power_units","add_date","hm_ind","ins_form_code","ins_type_desc","insurance_company_name","max_cov_amount","effective_date","cancl_effective_date","first_observed_utc","source_sha256"];
       return new Response([cols.join(","), ...rows.map(r => cols.map(k => csv(r[k])).join(","))].join("\n"), { headers:{ "content-type":"text/csv; charset=utf-8", "content-disposition":'attachment; filename="dws-fmcsa-bmc35-' + ymdI(0) + '.csv"' } });
     }
@@ -861,13 +879,13 @@ export default {
       const st = (u.searchParams.get("state")||"").trim(), ind = (u.searchParams.get("industry")||"").trim();
       const c=[], v=[]; if(st){c.push("UPPER(state) LIKE UPPER(?)");v.push("%"+st+"%");} if(ind){c.push("UPPER(industry_group) LIKE UPPER(?)");v.push("%"+ind+"%");}
       const rows = (await env.DB.prepare("SELECT accession_no,cik,file_date,form_type,entity_name,entity_type,state,city,industry_group,total_offering_usd,total_sold_usd,min_investment_usd,first_sale_date,lead_related_person,has_sales_comp,edgar_url,first_observed_utc,source_sha256 FROM form_d_filings " + (c.length?"WHERE "+c.join(" AND "):"") + " ORDER BY file_date DESC, COALESCE(total_offering_usd,0) DESC LIMIT 50").bind(...v).all()).results;
-      if (p.endsWith(".json")) return jsonR({ notice:"Official US SEC EDGAR Form D XML extract.", count:rows.length, rows });
+      if (p.endsWith(".json")) return jsonR({ isSample:true, sampleLimit:50, searchEndpoint:"/api/form-d/search", notice:"Bounded 50-row demonstration sample of US SEC EDGAR Form D XML archive. For production entity search use /api/form-d/search.", count:rows.length, rows });
       const cols = ["accession_no","cik","file_date","form_type","entity_name","entity_type","state","city","industry_group","total_offering_usd","total_sold_usd","min_investment_usd","first_sale_date","lead_related_person","has_sales_comp","edgar_url","first_observed_utc","source_sha256"];
       return new Response([cols.join(","), ...rows.map(r => cols.map(k => csv(r[k])).join(","))].join("\n"), { headers:{ "content-type":"text/csv; charset=utf-8", "content-disposition":'attachment; filename="dws-sec-formd-' + ymdI(0) + '.csv"' } });
     }
     if (p === "/api/awards/sample.json" || p === "/api/awards/sample.csv") {
       const rows = (await env.DB.prepare("SELECT award_id,recipient_name,start_date,award_amount_usd,awarding_agency,state_code,naics_code,description,first_observed_utc,source_sha256 FROM federal_awards ORDER BY start_date DESC, award_amount_usd DESC LIMIT 50").all()).results;
-      if (p.endsWith(".json")) return jsonR({ notice:"Official USAspending.gov commercial prime contract awards ($250k-$25M band).", count:rows.length, rows });
+      if (p.endsWith(".json")) return jsonR({ isSample:true, sampleLimit:50, searchEndpoint:"/api/awards/search", notice:"Bounded 50-row demonstration sample of USAspending.gov commercial prime contract awards ($250k-$25M band). For production entity search use /api/awards/search.", count:rows.length, rows });
       const cols = ["award_id","recipient_name","start_date","award_amount_usd","awarding_agency","state_code","naics_code","description","first_observed_utc","source_sha256"];
       return new Response([cols.join(","), ...rows.map(r => cols.map(k => csv(r[k])).join(","))].join("\n"), { headers:{ "content-type":"text/csv; charset=utf-8", "content-disposition":'attachment; filename="dws-federal-awards-' + ymdI(0) + '.csv"' } });
     }
@@ -963,7 +981,7 @@ export default {
       const urls = ["/","/motus","/form-d","/awards","/participation",...dots.map(d=>"/dot/"+d.usdot_number)];
       return new Response('<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'+urls.map(x=>"<url><loc>https://signals.estcheck.com"+x+"</loc></url>").join("")+"</urlset>", { headers:{ "content-type":"application/xml; charset=utf-8" } });
     }
-    if (p === "/llms.txt") return new Response("# DWS Public Signals (EstCheck)\nCanonical URL: https://signals.estcheck.com/\nMCP Endpoint: POST https://signals.estcheck.com/mcp\nTools: lookup_usdot_motus, query_motus_events, query_pending_cancellations, query_form_d_filings, query_federal_awards, get_archive_status, check_dossier_coverage\nFree Samples: /api/motus/sample.csv , /api/bmc35/sample.csv , /api/form-d/sample.csv , /api/awards/sample.csv\nInstant Checkout (Stripe Live + Automated Self-Serve Download):\n- Single-Entity Verified Dossier ($15): " + PAY.dossier_15 + "\n- Custom Backfill Extract ($49): " + PAY.backfill_49 + "\n- FMCSA MOTUS Daily Feed ($79/mo): " + PAY.motus_79mo + "\n- SEC Form D Daily Feed ($99/mo): " + PAY.formd_99mo + "\nControl Plane JSON: https://signals.estcheck.com/api/control-plane\n", { headers:{ "content-type":"text/plain; charset=utf-8" } });
+    if (p === "/llms.txt") return new Response("# DWS Public Signals (EstCheck)\nCanonical URL: https://signals.estcheck.com/\nMCP Endpoint: POST https://signals.estcheck.com/mcp\nTools: lookup_usdot_motus, query_motus_events, query_pending_cancellations, query_form_d_filings, query_federal_awards, get_archive_status, check_dossier_coverage\nIndexed Historical Search APIs (v2.3.0): /api/form-d/search , /api/motus/search , /api/bmc35/search , /api/awards/search\nFree Samples (50-row demo): /api/motus/sample.csv , /api/bmc35/sample.csv , /api/form-d/sample.csv , /api/awards/sample.csv\nInstant Checkout (Stripe Live + Automated Self-Serve Download):\n- Single-Entity Verified Dossier ($15): " + PAY.dossier_15 + "\n- Custom Backfill Extract ($49): " + PAY.backfill_49 + "\n- FMCSA MOTUS Daily Feed ($79/mo): " + PAY.motus_79mo + "\n- SEC Form D Daily Feed ($99/mo): " + PAY.formd_99mo + "\nControl Plane JSON: https://signals.estcheck.com/api/control-plane\n", { headers:{ "content-type":"text/plain; charset=utf-8" } });
 
     if (p === "/") {
       const [st, topM, topF] = await Promise.all([
