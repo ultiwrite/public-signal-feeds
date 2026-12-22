@@ -3,7 +3,7 @@
   "name": "estcheck-signals",
   "displayName": "EstCheck Signals",
   "description": "Zero-auth live FMCSA MOTUS trucking insurance suspensions, BMC-35 pending cancellations, SEC Form D offerings, and USAspending awards with interactive MCP App UI.",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "logo": "assets/logo.png",
   "suggestedPrompts": [
     "Show the live EstCheck archive status across FMCSA MOTUS, BMC-35, SEC Form D, and USAspending.",
