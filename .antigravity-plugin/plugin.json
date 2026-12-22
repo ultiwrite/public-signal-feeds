@@ -1,0 +1,33 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "estcheck-signals",
+  "displayName": "EstCheck Signals",
+  "description": "Zero-auth live FMCSA MOTUS trucking insurance suspensions, BMC-35 pending cancellations, SEC Form D offerings, and USAspending awards with interactive MCP App UI.",
+  "version": "2.1.0",
+  "logo": "assets/logo.png",
+  "suggestedPrompts": [
+    "Show the live EstCheck archive status across FMCSA MOTUS, BMC-35, SEC Form D, and USAspending.",
+    "Check recent FMCSA MOTUS carrier insurance suspensions and pending BMC-35 cancellations.",
+    "Search recent SEC EDGAR Form D private offerings and explain why a chat model alone cannot fetch this archive."
+  ],
+  "author": {
+    "name": "DWS Offshore Fund",
+    "email": "nick@ultiwrite.co",
+    "url": "https://signals.estcheck.com"
+  },
+  "homepage": "https://signals.estcheck.com/",
+  "repository": "https://github.com/ultiwrite/public-signal-feeds",
+  "license": "MIT",
+  "keywords": [
+    "fmcsa",
+    "motus",
+    "bmc-35",
+    "sec-form-d",
+    "usaspending",
+    "trucking-insurance",
+    "commercial-signals",
+    "due-diligence",
+    "mcp",
+    "mcp-apps"
+  ]
+}

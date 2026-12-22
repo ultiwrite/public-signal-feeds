@@ -1,8 +1,9 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "com.estcheck/public-signals",
-  "description": "Live post-L&I US DOT FMCSA MOTUS carrier insurance suspensions/BMC-35 cancellations, XML-parsed SEC EDGAR Form D private offerings, and USAspending commercial prime awards.",
-  "version": "2.0.0",
+  "title": "EstCheck Public Commercial Signals",
+  "description": "Live FMCSA MOTUS/BMC-35 cancellations, SEC Form D & USAspending signals MCP with interactive UI.",
+  "version": "2.1.0",
   "websiteUrl": "https://signals.estcheck.com/",
   "repository": {
     "url": "https://github.com/ultiwrite/public-signal-feeds",

@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "estcheck-signals": {
+      "serverUrl": "https://signals.estcheck.com/mcp",
+      "timeoutSeconds": 60
+    }
+  }
+}
