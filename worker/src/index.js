@@ -6,7 +6,15 @@ import {
   handleFormDSearch,
   handleMotusSearch,
 } from "./search.js";
-const VER = "2.3.0";
+import {
+  FORM_D_ROLLING_WINDOW_DAYS,
+  SEC_POLITE_DELAY_MS,
+  defaultSleep,
+  fetchSecFormDIndex,
+  fetchWithSecRetry,
+  parseFormDPrimaryXml,
+} from "./formd.js";
+const VER = "2.3.1";
 const SEC_UA = "DWS-Public-Signals/2.0 (dennisl@dwsoffshorepartners.com)";
 const DOT_UA = "DWS-Public-Signals/2.0";
 const INDEXNOW_KEY = "e8c4f19b7a2d4c6e91f0b3a8d5e72c14";
@@ -172,71 +180,61 @@ async function harvestPendingCancels(env, batchLimit = 240) {
   }
 }
 
-// Stream 2: COMPLETE SEC EDGAR Form D / D-A (full EFTS offset pagination + cursor drain)
-const xTag = (xml,t) => { const m = xml.match(new RegExp("<"+t+">([\\s\\S]*?)</"+t+">","i")); return m ? m[1].replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g,"$1").trim() : null; };
-const xDec = s => s ? s.replace(/&amp;/g,"&").replace(/&lt;/g,"<").replace(/&gt;/g,">").replace(/&quot;/g,'"').replace(/&apos;|&#39;/g,"'") : null;
-const xNum = (xml,t) => { const r = xTag(xml,t); if(!r) return null; const n = Number(r.replace(/[,$\s]/g,"")); return Number.isFinite(n) ? n : null; };
-
+// Stream 2: COMPLETE SEC EDGAR Form D / D-A (unified root_forms=D rolling window + EDGAR Atom fallback + polite XML pacing)
 async function harvestFormDComplete(env, maxNew = 40) {
   const started = new Date().toISOString();
   const runId = "formd-full-" + Date.now() + "-" + Math.random().toString(36).slice(2,6);
   try {
-    const startdt = "2026-12-15", enddt = ymdI(0);
-    // Paginate EFTS index per form ("D" and "D/A" separately — SEC EFTS intermittently returns HTTP 500 on comma-joined forms=D,D/A)
-    const allHits = [];
-    let upTotal = 0;
-    for (const formCode of ["D", "D/A"]) {
-      let formTotal = 0;
-      let formCollected = 0;
-      for (let from = 0; from < 600; from += 100) {
-        const r = await fetch("https://efts.sec.gov/LATEST/search-index?forms="+encodeURIComponent(formCode)+"&dateRange=custom&startdt="+startdt+"&enddt="+enddt+"&from="+from, { headers: { "user-agent": SEC_UA, accept: "application/json" } });
-        if (!r.ok) throw new Error("SEC EFTS (" + formCode + ") HTTP " + r.status);
-        const j = await r.json();
-        if (from === 0) {
-          formTotal = Number(j?.hits?.total?.value || 0);
-          upTotal += formTotal;
-        }
-        const batch = j?.hits?.hits || [];
-        allHits.push(...batch);
-        formCollected += batch.length;
-        if (batch.length < 100 || formCollected >= formTotal) break;
-      }
-    }
-    // Deduplicate unique accession numbers across index
-    const uniq = new Map();
-    for (const h of allHits) {
-      const s = h._source || {};
-      if (s.adsh && s.ciks?.length && !uniq.has(s.adsh)) {
-        uniq.set(s.adsh, { adsh: s.adsh, cik: String(Number(s.ciks[0])), fd: s.file_date||enddt, ft: s.form||"D", fb: s.display_names?.[0]||"Unknown" });
-      }
-    }
-    const ex = new Set(((await env.DB.prepare("SELECT accession_no FROM form_d_filings WHERE file_date >= ?").bind(startdt).all()).results||[]).map(r => r.accession_no));
-    const missing = [...uniq.values()].filter(x => !ex.has(x.adsh));
+    const startdt = ymdI(FORM_D_ROLLING_WINDOW_DAYS), enddt = ymdI(0);
+    const lookbackDt = ymdI(FORM_D_ROLLING_WINDOW_DAYS + 3);
+    const indexResult = await fetchSecFormDIndex({ startdt, enddt, userAgent: SEC_UA });
+    const filings = indexResult.filings;
+    const ex = new Set(((await env.DB.prepare("SELECT accession_no FROM form_d_filings WHERE file_date >= ?").bind(lookbackDt).all()).results||[]).map(r => r.accession_no));
+    const missing = filings.filter(x => !ex.has(x.adsh));
     const todo = missing.slice(0, maxNew);
-    const { hash, key } = await putR2(env, "form-d-index", JSON.stringify({ captured_utc: started, startdt, enddt, upTotal, unique_adsh: uniq.size, remaining_before: missing.length }));
+    const dCount = filings.filter(x => x.ft === "D").length;
+    const daCount = filings.filter(x => x.ft === "D/A").length;
+    const { hash, key } = await putR2(env, "form-d-index", JSON.stringify({
+      captured_utc: started,
+      startdt,
+      enddt,
+      source_mode: indexResult.sourceMode,
+      partial_index: indexResult.partialIndex,
+      index_warning: indexResult.indexWarning,
+      upstream_total: indexResult.upstreamTotal,
+      unique_adsh: filings.length,
+      form_d_count: dCount,
+      form_da_count: daCount,
+      remaining_before: missing.length,
+    }));
     const now = new Date().toISOString();
     const stmts = [];
     let failed = 0;
-    for (const it of todo) {
+    for (let i = 0; i < todo.length; i++) {
+      const it = todo[i];
+      if (i > 0) await defaultSleep(SEC_POLITE_DELAY_MS);
       const xUrl = "https://www.sec.gov/Archives/edgar/data/" + it.cik + "/" + it.adsh.replace(/-/g,"") + "/primary_doc.xml";
       try {
-        const xr = await fetch(xUrl, { headers: { "user-agent": SEC_UA, accept: "application/xml,text/xml" } });
+        const xr = await fetchWithSecRetry(
+          xUrl,
+          { "user-agent": SEC_UA, accept: "application/xml,text/xml" },
+          { maxRetries: 1, baseDelayMs: 250 },
+        );
         if (!xr.ok) { failed++; continue; }
         const xml = await xr.text();
         const xh = await sha256(xml);
-        const rel = xTag(xml, "relatedPersonInfo");
-        const lp = rel ? ((xDec(xTag(rel,"firstName"))||"") + " " + (xDec(xTag(rel,"lastName"))||"")).trim() || null : null;
-        const fsRaw = xTag(xml,"dateOfFirstSale");
-        const fs = fsRaw ? (xTag(fsRaw,"value") || fsRaw) : null;
-        stmts.push(env.DB.prepare("INSERT OR IGNORE INTO form_d_filings VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)").bind(it.adsh,it.cik,it.fd,it.ft,xDec(xTag(xml,"entityName"))||it.fb,xDec(xTag(xml,"entityType")),xDec(xTag(xml,"stateOrCountryDescription"))||xDec(xTag(xml,"stateOrCountry")),xDec(xTag(xml,"city")),xDec(xTag(xml,"industryGroupType"))||"Other",xNum(xml,"totalOfferingAmount"),xNum(xml,"totalAmountSold"),xNum(xml,"minimumInvestmentAccepted"),fs&&/^\d{4}-\d{2}-\d{2}$/.test(fs)?fs:null,lp,/<recipientName>/.test(xml)?1:0,xUrl,now,xh,key));
+        const parsed = parseFormDPrimaryXml(xml, it.fb);
+        stmts.push(env.DB.prepare("INSERT OR IGNORE INTO form_d_filings VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)").bind(it.adsh,it.cik,it.fd,it.ft,parsed.entityName,parsed.entityType,parsed.state,parsed.city,parsed.industryGroup,parsed.totalOfferingUsd,parsed.totalSoldUsd,parsed.minInvestmentUsd,parsed.firstSaleDate,parsed.leadRelatedPerson,parsed.hasSalesComp,xUrl,now,xh,key));
       } catch { failed++; }
     }
     if (stmts.length) await env.DB.batch(stmts);
-    const dbTot = (await env.DB.prepare("SELECT count(*) AS c FROM form_d_filings WHERE file_date >= ?").bind(startdt).first())?.c || 0;
-    const remAfter = Math.max(0, uniq.size - dbTot);
-    await upsertCursor(env, "sec_form_d", enddt, dbTot, uniq.size, dbTot, failed, remAfter === 0 ? "complete" : "draining", "unique_adsh_since_2026-12-15=" + uniq.size + ", remaining=" + remAfter);
-    await env.DB.prepare("INSERT INTO harvest_runs VALUES (?,?,?,'sec_form_d_complete',?,?,?,?,'ok',NULL)").bind(runId,started,new Date().toISOString(),uniq.size,stmts.length,key,hash).run();
-    return { ok:true, unique_upstream: uniq.size, parsed_new: stmts.length, failed, db_total: dbTot, remaining: remAfter };
+    const windowDbTot = (await env.DB.prepare("SELECT count(*) AS c FROM form_d_filings WHERE file_date >= ?").bind(startdt).first())?.c || 0;
+    const allDbTot = (await env.DB.prepare("SELECT count(*) AS c FROM form_d_filings").first())?.c || 0;
+    const remAfter = Math.max(0, missing.length - stmts.length);
+    const cursorNotes = `mode=${indexResult.sourceMode}, window=${startdt}..${enddt}, indexed_D=${dCount}, indexed_DA=${daCount}, remaining=${remAfter}` + (indexResult.indexWarning ? `, warn=${indexResult.indexWarning}` : "");
+    await upsertCursor(env, "sec_form_d", enddt, windowDbTot, indexResult.upstreamTotal, windowDbTot, failed, remAfter === 0 && !indexResult.partialIndex ? "complete" : "draining", cursorNotes);
+    await env.DB.prepare("INSERT INTO harvest_runs VALUES (?,?,?,'sec_form_d_complete',?,?,?,?,'ok',?)").bind(runId,started,new Date().toISOString(),filings.length,stmts.length,key,hash,indexResult.indexWarning).run();
+    return { ok:true, source_mode: indexResult.sourceMode, unique_upstream: filings.length, upstream_total: indexResult.upstreamTotal, parsed_new: stmts.length, failed, window_db_total: windowDbTot, db_total: allDbTot, remaining: remAfter, index_warning: indexResult.indexWarning };
   } catch (err) {
     await env.DB.prepare("INSERT INTO harvest_runs VALUES (?,?,?,'sec_form_d_complete',0,0,NULL,NULL,'error',?)").bind(runId,started,new Date().toISOString(),String(err?.message||err)).run();
     return { ok:false, error:String(err?.message||err) };
