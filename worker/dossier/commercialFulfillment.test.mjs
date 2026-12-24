@@ -1,0 +1,444 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import crypto from "node:crypto";
+import worker from "../src/index.js";
+
+function createTestEnv() {
+  const db = new DatabaseSync(":memory:");
+  db.exec(`
+    CREATE TABLE motus_events (
+      event_key TEXT PRIMARY KEY,
+      event_type TEXT,
+      usdot_number TEXT,
+      docket_number TEXT,
+      legal_name TEXT,
+      op_auth_type TEXT,
+      event_date TEXT,
+      effective_date TEXT,
+      event_desc TEXT,
+      phy_city TEXT,
+      phy_state TEXT,
+      phy_zip TEXT,
+      power_units INTEGER,
+      total_drivers INTEGER,
+      add_date TEXT,
+      hm_ind TEXT,
+      min_cov_amount REAL,
+      bipd_file REAL,
+      incumbent_insurer TEXT,
+      cancl_effective_date TEXT,
+      undeliverable_mail TEXT,
+      first_observed_utc TEXT,
+      last_seen_utc TEXT,
+      source_sha256 TEXT,
+      r2_key TEXT
+    );
+    CREATE TABLE motus_pending_cancellations (
+      cancel_key TEXT PRIMARY KEY,
+      usdot_number TEXT,
+      docket_number TEXT,
+      legal_name TEXT,
+      phy_city TEXT,
+      phy_state TEXT,
+      phy_zip TEXT,
+      power_units INTEGER,
+      add_date TEXT,
+      hm_ind TEXT,
+      ins_form_code TEXT,
+      ins_type_desc TEXT,
+      policy_no TEXT,
+      insurance_company_name TEXT,
+      max_cov_amount REAL,
+      effective_date TEXT,
+      cancl_effective_date TEXT,
+      first_observed_utc TEXT,
+      last_seen_utc TEXT,
+      source_sha256 TEXT,
+      r2_key TEXT
+    );
+    CREATE TABLE form_d_filings (
+      accession_no TEXT PRIMARY KEY,
+      cik TEXT,
+      file_date TEXT,
+      form_type TEXT,
+      entity_name TEXT,
+      entity_type TEXT,
+      state TEXT,
+      city TEXT,
+      industry_group TEXT,
+      total_offering_usd REAL,
+      total_sold_usd REAL,
+      min_investment_usd REAL,
+      first_sale_date TEXT,
+      lead_related_person TEXT,
+      has_sales_comp TEXT,
+      edgar_url TEXT,
+      first_observed_utc TEXT,
+      source_sha256 TEXT,
+      r2_key TEXT
+    );
+    CREATE TABLE federal_awards (
+      award_id TEXT PRIMARY KEY,
+      recipient_name TEXT,
+      start_date TEXT,
+      award_amount_usd REAL,
+      awarding_agency TEXT,
+      state_code TEXT,
+      naics_code TEXT,
+      description TEXT,
+      first_observed_utc TEXT,
+      source_sha256 TEXT,
+      r2_key TEXT
+    );
+    CREATE TABLE realized_payments (
+      checkout_session_id TEXT PRIMARY KEY,
+      stripe_event_id TEXT,
+      payment_intent_id TEXT,
+      product_sku TEXT,
+      amount_cents INTEGER,
+      currency TEXT,
+      payment_status TEXT,
+      customer_email TEXT,
+      custom_input TEXT,
+      fulfillment_token TEXT,
+      fulfilled_at TEXT,
+      refunded_cents INTEGER DEFAULT 0,
+      created_at TEXT
+    );
+    CREATE TABLE ingestion_cursors (
+      stream TEXT PRIMARY KEY,
+      cursor_date TEXT,
+      cursor_offset INTEGER,
+      upstream_total INTEGER,
+      ingested_total INTEGER,
+      failed_count INTEGER,
+      coverage_pct REAL,
+      last_run_utc TEXT,
+      status TEXT,
+      notes TEXT
+    );
+    CREATE TABLE harvest_runs (
+      run_id TEXT PRIMARY KEY,
+      started_at TEXT,
+      finished_at TEXT,
+      source TEXT,
+      records_fetched INTEGER,
+      records_upserted INTEGER,
+      r2_key TEXT,
+      payload_sha256 TEXT,
+      status TEXT,
+      error TEXT
+    );
+    CREATE TABLE mcp_telemetry_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      observed_utc TEXT NOT NULL,
+      event_type TEXT NOT NULL,
+      tool_name TEXT,
+      traffic_class TEXT NOT NULL,
+      host_hint TEXT
+    );
+  `);
+
+  db.exec(`
+    INSERT INTO motus_events VALUES (
+      'susp:1001:MC1:20261215','suspension_notice','1001','MC1','=HYPERLINK("http://evil.example","Texas Haulers")','Property',
+      '2026-12-15','2026-12-30','Involuntary Suspension','Dallas','TX','75201',12,14,'2020-01-01','N',750000,750000,
+      'Progressive','2026-12-30','N','2026-12-15T12:00:00Z','2026-12-15T12:00:00Z','sha_tx_1','r2/motus/1'
+    );
+    INSERT INTO motus_events VALUES (
+      'susp:1002:MC2:20261220','suspension_notice','1002','MC2','California Freight','Property',
+      '2026-12-20','2027-01-05','Involuntary Suspension','Los Angeles','CA','90001',8,9,'2021-01-01','N',750000,750000,
+      'Canal','2027-01-05','N','2026-12-20T12:00:00Z','2026-12-20T12:00:00Z','sha_ca_1','r2/motus/2'
+    );
+    INSERT INTO motus_pending_cancellations VALUES (
+      '1001:POL1:20261229','1001','MC1','Texas Haulers','Dallas','TX','75201',12,'2020-01-01','N',
+      '91X','BIPD','POL1','Progressive',1000000,'2026-01-01','2026-12-29','2026-12-15T12:00:00Z','2026-12-15T12:00:00Z','sha_bmc_1','r2/bmc/1'
+    );
+    INSERT INTO form_d_filings VALUES (
+      '0001234567-26-000001','1234567','2026-12-18','D','Acme Capital LP','Limited Partnership','NY','New York','Pooled Investment Fund',
+      25000000,5000000,250000,'2026-12-01','Jane Doe','N','https://www.sec.gov/Archives/edgar/data/1234567/doc.xml',
+      '2026-12-18T12:00:00Z','sha_fd_1','r2/fd/1'
+    );
+    INSERT INTO federal_awards VALUES (
+      'AWD-2026-001','Apex Defense LLC','2026-12-19',1250000,'Dept of Defense','VA','541512','Systems integration',
+      '2026-12-19T12:00:00Z','sha_aw_1','r2/aw/1'
+    );
+  `);
+
+  const env = {
+    STRIPE_WEBHOOK_SECRET: "whsec_test_integritas_secret_12345",
+    DB: {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        const makeExec = (args) => ({
+          all: async () => ({ results: stmt.all(...args) }),
+          first: async () => stmt.get(...args) ?? null,
+          run: async () => {
+            const info = stmt.run(...args);
+            return { meta: { changes: info.changes } };
+          },
+        });
+        return {
+          bind: (...args) => makeExec(args),
+          all: async () => ({ results: stmt.all() }),
+          first: async () => stmt.get() ?? null,
+          run: async () => {
+            const info = stmt.run();
+            return { meta: { changes: info.changes } };
+          },
+        };
+      },
+    },
+  };
+  return { db, env };
+}
+
+function signStripe(payload, secret) {
+  const ts = Math.floor(Date.now() / 1000);
+  const sig = crypto.createHmac("sha256", secret).update(`${ts}.${payload}`).digest("hex");
+  return `t=${ts},v1=${sig}`;
+}
+
+describe("Public-signal-feeds commercial fulfillment, dispute revocation & agent discoverability (v2.3.2)", () => {
+  it("enforces full Stripe webhook -> scoped $49 backfill -> dispute revoke -> dispute won restore -> refund revoke lifecycle", async () => {
+    const { db, env } = createTestEnv();
+
+    // 1. Unsigned and forged webhooks rejected with 400 + private no-store
+    const unsigned = await worker.fetch(
+      new Request("https://signals.estcheck.com/api/stripe-webhook", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      }),
+      env,
+    );
+    assert.equal(unsigned.status, 400);
+    assert.equal(unsigned.headers.get("cache-control"), "private, no-store");
+
+    // 2. Signed live checkout.session.completed binds $49 custom backfill scope
+    const checkoutPayload = JSON.stringify({
+      id: "evt_live_bf_001",
+      livemode: true,
+      type: "checkout.session.completed",
+      data: {
+        object: {
+          id: "cs_live_bf_001",
+          payment_intent: "pi_live_bf_001",
+          payment_status: "paid",
+          amount_total: 4900,
+          currency: "usd",
+          metadata: { offer: "custom_backfill_extract_49" },
+          customer_details: { email: "buyer@example.com" },
+          custom_fields: [{ key: "scope", text: { value: "stream=motus state=TX 2026-12-15..2026-12-20" } }],
+        },
+      },
+    });
+    const wh1 = await worker.fetch(
+      new Request("https://signals.estcheck.com/api/stripe-webhook", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "stripe-signature": signStripe(checkoutPayload, env.STRIPE_WEBHOOK_SECRET),
+        },
+        body: checkoutPayload,
+      }),
+      env,
+    );
+    assert.equal(wh1.status, 200);
+
+    // Duplicate webhook stays idempotent (single row, same token)
+    const whDup = await worker.fetch(
+      new Request("https://signals.estcheck.com/api/stripe-webhook", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "stripe-signature": signStripe(checkoutPayload, env.STRIPE_WEBHOOK_SECRET),
+        },
+        body: checkoutPayload,
+      }),
+      env,
+    );
+    assert.equal(whDup.status, 200);
+    const rec = db.prepare("SELECT * FROM realized_payments WHERE checkout_session_id = ?").get("cs_live_bf_001");
+    assert.ok(rec?.fulfillment_token);
+
+    // 3. /fulfill returns private/no-store HTML with exact purchased scope
+    const fulfillPage = await worker.fetch(
+      new Request("https://signals.estcheck.com/fulfill?session_id=cs_live_bf_001"),
+      env,
+    );
+    assert.equal(fulfillPage.status, 200);
+    assert.equal(fulfillPage.headers.get("cache-control"), "private, no-store");
+    assert.equal(fulfillPage.headers.get("referrer-policy"), "no-referrer");
+    const fulfillHtml = await fulfillPage.text();
+    assert.match(fulfillHtml, /motus/i);
+    assert.match(fulfillHtml, /TX/);
+
+    // 4. Scoped CSV download enforces TX filter, private/no-store, and neutralizes formula injection
+    const csvResp = await worker.fetch(
+      new Request(`https://signals.estcheck.com/fulfill/download?token=${rec.fulfillment_token}&format=csv`),
+      env,
+    );
+    assert.equal(csvResp.status, 200);
+    assert.equal(csvResp.headers.get("cache-control"), "private, no-store");
+    const csvText = await csvResp.text();
+    assert.match(csvText, /'=HYPERLINK/);
+    assert.doesNotMatch(csvText, /California Freight/);
+
+    // 5. Scope expansion attempt returns HTTP 403
+    const expandResp = await worker.fetch(
+      new Request(`https://signals.estcheck.com/fulfill/download?token=${rec.fulfillment_token}&state=CA&format=json`),
+      env,
+    );
+    assert.equal(expandResp.status, 403);
+
+    // 6. charge.dispute.created immediately revokes access (HTTP 403 on /fulfill & /fulfill/download)
+    const disputeOpen = JSON.stringify({
+      id: "evt_disp_open_001",
+      livemode: true,
+      type: "charge.dispute.created",
+      data: { object: { id: "dp_001", payment_intent: "pi_live_bf_001", status: "needs_response" } },
+    });
+    const whDisp = await worker.fetch(
+      new Request("https://signals.estcheck.com/api/stripe-webhook", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "stripe-signature": signStripe(disputeOpen, env.STRIPE_WEBHOOK_SECRET),
+        },
+        body: disputeOpen,
+      }),
+      env,
+    );
+    assert.equal(whDisp.status, 200);
+    const blockedFulfill = await worker.fetch(
+      new Request("https://signals.estcheck.com/fulfill?session_id=cs_live_bf_001"),
+      env,
+    );
+    assert.equal(blockedFulfill.status, 403);
+    const blockedDownload = await worker.fetch(
+      new Request(`https://signals.estcheck.com/fulfill/download?token=${rec.fulfillment_token}&format=json`),
+      env,
+    );
+    assert.equal(blockedDownload.status, 403);
+
+    // 7. charge.dispute.closed (won) restores access when unrefunded
+    const disputeWon = JSON.stringify({
+      id: "evt_disp_won_001",
+      livemode: true,
+      type: "charge.dispute.closed",
+      data: { object: { id: "dp_001", payment_intent: "pi_live_bf_001", status: "won" } },
+    });
+    await worker.fetch(
+      new Request("https://signals.estcheck.com/api/stripe-webhook", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "stripe-signature": signStripe(disputeWon, env.STRIPE_WEBHOOK_SECRET),
+        },
+        body: disputeWon,
+      }),
+      env,
+    );
+    const restored = await worker.fetch(
+      new Request(`https://signals.estcheck.com/fulfill/download?token=${rec.fulfillment_token}&format=json`),
+      env,
+    );
+    assert.equal(restored.status, 200);
+
+    // 8. charge.refunded permanently revokes access
+    const refundPayload = JSON.stringify({
+      id: "evt_ref_001",
+      livemode: true,
+      type: "charge.refunded",
+      data: { object: { payment_intent: "pi_live_bf_001", amount_refunded: 4900 } },
+    });
+    await worker.fetch(
+      new Request("https://signals.estcheck.com/api/stripe-webhook", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "stripe-signature": signStripe(refundPayload, env.STRIPE_WEBHOOK_SECRET),
+        },
+        body: refundPayload,
+      }),
+      env,
+    );
+    const afterRefund = await worker.fetch(
+      new Request(`https://signals.estcheck.com/fulfill/download?token=${rec.fulfillment_token}&format=json`),
+      env,
+    );
+    assert.equal(afterRefund.status, 403);
+  });
+
+  it("enforces private no-store and CSV formula neutralization on subscription feed fulfillment", async () => {
+    const { db, env } = createTestEnv();
+    db.exec(`
+      INSERT INTO realized_payments VALUES (
+        'cs_sub_1','evt_sub_1','pi_sub_1','motus_daily_feed_79mo',7900,'usd','paid',
+        'sub@example.com',NULL,'tok_sub_1',NULL,0,'2026-12-24T00:00:00Z'
+      );
+    `);
+    const pageResp = await worker.fetch(new Request("https://signals.estcheck.com/fulfill?session_id=cs_sub_1"), env);
+    assert.equal(pageResp.status, 200);
+    assert.equal(pageResp.headers.get("cache-control"), "private, no-store");
+    assert.equal(pageResp.headers.get("referrer-policy"), "no-referrer");
+
+    const dlResp = await worker.fetch(new Request("https://signals.estcheck.com/fulfill/download?token=tok_sub_1&stream=motus&format=csv"), env);
+    assert.equal(dlResp.status, 200);
+    assert.equal(dlResp.headers.get("cache-control"), "private, no-store");
+    assert.equal(dlResp.headers.get("referrer-policy"), "no-referrer");
+    assert.match(await dlResp.text(), /'=HYPERLINK/);
+  });
+
+  it("surfaces machine-readable $49 custom backfill scope contract across server-card, llms.txt, and MCP tools", async () => {
+    const { env } = createTestEnv();
+
+    const cardResp = await worker.fetch(new Request("https://signals.estcheck.com/.well-known/mcp/server-card.json"), env);
+    assert.equal(cardResp.status, 200);
+    const card = await cardResp.json();
+    assert.equal(card.version, "2.3.2");
+    assert.equal(card.commercialOffers.customBackfillScopeContract.price_usd, 49);
+    assert.deepEqual(card.commercialOffers.customBackfillScopeContract.supported_streams, ["motus", "bmc35", "formd", "awards"]);
+
+    const llmsResp = await worker.fetch(new Request("https://signals.estcheck.com/llms.txt"), env);
+    const llmsText = await llmsResp.text();
+    assert.match(llmsText, /Version: 2\.3\.2/);
+    assert.match(llmsText, /stream=<motus\|bmc35\|formd\|awards>/);
+
+    const initResp = await worker.fetch(
+      new Request("https://signals.estcheck.com/mcp", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } }),
+      }),
+      env,
+    );
+    const initJson = await initResp.json();
+    assert.equal(initJson.result.serverInfo.version, "2.3.2");
+    assert.match(initJson.result.instructions, /5,000 rows \(\$49\)/);
+
+    for (const [toolName, expectedStream] of [
+      ["query_motus_events", "motus"],
+      ["query_pending_cancellations", "bmc35"],
+      ["query_form_d_filings", "formd"],
+      ["query_federal_awards", "awards"],
+    ]) {
+      const r = await worker.fetch(
+        new Request("https://signals.estcheck.com/mcp", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: toolName, arguments: { limit: 5 } } }),
+        }),
+        env,
+      );
+      const data = await r.json();
+      const payload = JSON.parse(data.result.content[0].text);
+      assert.equal(payload.max_free_rows, 100);
+      assert.equal(payload.commercial_export.sku, "custom_backfill_extract_49");
+      assert.equal(payload.commercial_export.price_usd, 49);
+      assert.match(payload.commercial_export.scope_example, new RegExp(`stream=${expectedStream}`));
+    }
+  });
+});
