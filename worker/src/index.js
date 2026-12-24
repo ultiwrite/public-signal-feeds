@@ -14,6 +14,12 @@ import {
   fetchWithSecRetry,
   parseFormDPrimaryXml,
 } from "./formd.js";
+import {
+  CUSTOM_BACKFILL_SKU,
+  formatScopeSummary,
+  fulfillCustomBackfillResponse,
+  parseCustomBackfillScope,
+} from "./backfillScope.js";
 const VER = "2.3.1";
 const SEC_UA = "DWS-Public-Signals/2.0 (dennisl@dwsoffshorepartners.com)";
 const DOT_UA = "DWS-Public-Signals/2.0";
@@ -749,6 +755,16 @@ export default {
         view.headers.set("referrer-policy","no-referrer");
         return view;
       }
+      if(rec.product_sku===CUSTOM_BACKFILL_SKU){
+        const parsed=parseCustomBackfillScope(rec.custom_input);
+        const body=parsed.ok && parsed.scope
+          ? "<div class='c'><span class='p o'>PAYMENT VERIFIED · SCOPED BACKFILL</span><h1>Custom Backfill Extract</h1><p>Amount captured: <strong>$"+(rec.amount_cents/100).toFixed(2)+" USD</strong></p><p>Enforced purchased scope: <code>"+esc(formatScopeSummary(parsed.scope))+"</code></p><div style='margin-top:16px;display:flex;flex-wrap:wrap;gap:10px'><a class='btn' href='/fulfill/download?token="+tok+"&amp;format=csv'>Download Scoped CSV</a><a class='btn s' href='/fulfill/download?token="+tok+"&amp;format=json'>Download Scoped JSON</a></div><p class='m' style='margin-top:14px'>Exports are strictly restricted to your purchased scope and verified against live archive coverage bounds. Orders are marked fulfilled only after a complete scoped export succeeds.</p></div>"
+          : "<div class='c'><span class='p w'>SCOPE REVIEW REQUIRED</span><h1>Custom Backfill Pending Scope Verification</h1><p>Payment verified ($"+(rec.amount_cents/100).toFixed(2)+" USD), but the recorded scope <code>"+esc(rec.custom_input||"(empty)")+"</code> could not be fulfilled automatically:</p><ul>"+parsed.errors.map(e=>"<li>"+esc(e)+"</li>").join("")+"</ul><p class='m'>No unscoped file has been issued and this order has not been marked fulfilled. Contact support with session ID <code>"+esc(rec.checkout_session_id)+"</code> for scoped fulfillment or a full refund.</p></div>";
+        const view=htmlR(page("Your Custom Backfill Extract — DWS Public Signals","Scoped paid fulfillment",body));
+        view.headers.set("cache-control","private, no-store");
+        view.headers.set("referrer-policy","no-referrer");
+        return view;
+      }
       return htmlR(page("Instant Verified Download — DWS Public Signals","Verified paid fulfillment","<div class='c'><span class='p o'>PAYMENT VERIFIED · INSTANT FULFILLMENT</span><h1>Order Confirmed: "+esc(rec.product_sku)+"</h1><p>Amount captured: <strong>$"+(rec.amount_cents/100).toFixed(2)+" USD</strong> · Scope: <code>"+esc(rec.custom_input||"All states / full universe")+"</code></p><div style='margin-top:16px;display:flex;flex-wrap:wrap;gap:10px'><a class='btn' href='/fulfill/download?token="+tok+"&stream=motus&format=csv'>Download Complete MOTUS CSV</a><a class='btn' href='/fulfill/download?token="+tok+"&stream=bmc35&format=csv'>Download Pending BMC-35 Cancellations CSV</a><a class='btn' href='/fulfill/download?token="+tok+"&stream=formd&format=csv'>Download Complete SEC Form D CSV</a><a class='btn s' href='/fulfill/download?token="+tok+"&stream=awards&format=csv'>Download Federal Prime Awards CSV</a></div><p class='m' style='margin-top:14px'>Bookmark this fulfillment URL. Your download token provides direct CSV/JSON export with SHA-256 source provenance receipts.</p></div>"));
     }
     if (p === "/fulfill/download") {
@@ -756,6 +772,7 @@ export default {
       const rec = await env.DB.prepare("SELECT * FROM realized_payments WHERE fulfillment_token = ? AND payment_status='paid'").bind(tok).first();
       if (!rec||!SKUS.has(rec.product_sku)||rec.refunded_cents>0) return jsonR({ ok:false, error:"invalid_or_unpaid_token" }, 403);
       if(rec.product_sku==="single_entity_dossier_15") return dossierResponse(env,rec,fmt);
+      if(rec.product_sku===CUSTOM_BACKFILL_SKU) return fulfillCustomBackfillResponse(env,rec,u,fmt);
       await env.DB.prepare("UPDATE realized_payments SET fulfilled_at = COALESCE(fulfilled_at, ?) WHERE fulfillment_token = ?").bind(new Date().toISOString(), tok).run();
       let rows = [];
       if (stream === "bmc35") rows = (await env.DB.prepare("SELECT * FROM motus_pending_cancellations ORDER BY cancl_effective_date ASC, COALESCE(power_units,0) DESC LIMIT 5000").all()).results;
