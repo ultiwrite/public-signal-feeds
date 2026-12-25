@@ -259,3 +259,16 @@ const get = (path, customEnv = env) =>
 }
 
 console.log("indexed historical search tests passed (all 7 assertions suites)");
+
+// Public checkout entry points must disclose the server's bounded backfill scope.
+for (const [path, stream] of [["/motus", "motus"], ["/form-d", "formd"], ["/awards", "awards"]]) {
+  const response = await get(path);
+  assert.equal(response.status, 200, path);
+  const html = await response.text();
+  assert.match(html, /5,000 archived rows/, path);
+  assert.ok(html.includes("stream=" + stream + " "), path);
+  assert.match(html, /current archive coverage/, path);
+  assert.match(html, /required scope at checkout/, path);
+  assert.doesNotMatch(html, /Download Full Backfill Extract/, path);
+  assert.ok(html.includes("https://buy.stripe.com/eVqbJ2bPE0aygU03Iiak00d"), path);
+}

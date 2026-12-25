@@ -44,14 +44,14 @@ Continuous, paginated public-record commercial intelligence archived with SHA-25
    - Joins official US DOT Socrata MOTUS tables (`e67p-xyd5`, `dm5j-zc6c`, `3uet-3z4i`, `az4n-8mr2`, `inys-ebih`, `x96h-evps`) for 30-day involuntary suspension notices, pending BMC-35 cancellations, newly active MC/USDOT authorities, fleet size (`power_units`), hazmat flag, carrier age, required BIPD coverage, and incumbent insurer.
    - Strict TCPA/DNC hygiene (personal phones/emails omitted from bulk exports). Not a consumer reporting agency; not for FCRA-regulated personal eligibility decisions.
 2. **SEC EDGAR Form D / D-A Daily Private Capital Offerings (XML-Parsed)**
-   - Complete paginated extraction directly from SEC EDGAR `primary_doc.xml`: issuer legal name, state, city, industry group, total offering USD, amount sold, minimum investment, first sale date, lead executive officer/GP, and broker-dealer compensation flag.
+   - Paginated archive extraction directly from SEC EDGAR `primary_doc.xml`: issuer legal name, state, city, industry group, total offering USD, amount sold, minimum investment, first sale date, lead executive officer/GP, and broker-dealer compensation flag.
 3. **USAspending.gov Commercial Federal Prime Awards ($250k–$25M Band)**
    - Newly awarded SMB and mid-market federal prime contracts triggering immediate commercial spend on surety/performance bonds, insurance, DCAA compliance, staffing, and receivables financing.
 
 ## Live Instant Checkout (Stripe Live -> Immediate Self-Serve CSV/JSON Fulfillment)
 
 - **Single-Entity Verified Federal Dossier ($15 one-time)**: https://buy.stripe.com/14A00k2f4g9w47e1Aaak00c
-- **Custom Filtered Backfill Extract ($49 one-time)**: https://buy.stripe.com/eVqbJ2bPE0aygU03Iiak00d
+- **Custom Filtered Backfill Extract ($49 one-time)**: https://buy.stripe.com/eVqbJ2bPE0aygU03Iiak00d — select one stream (motus, bmc35, formd, or awards), up to 5,000 archived rows in CSV/JSON. Enter a date range and applicable filters at checkout, e.g. `stream=motus state=TX 2026-12-01..2026-12-24`. Check [current archive coverage](https://signals.estcheck.com/api/control-plane) first; unavailable records are not included.
 - **FMCSA MOTUS Daily Event Feed ($79/month)**: https://buy.stripe.com/4gMcN69Hw1eC1Z67Yyak00e
 - **SEC Form D Daily Private Capital Feed ($99/month)**: https://buy.stripe.com/4gM3cwg5U6yW5bidiSak00f
 
