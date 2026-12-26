@@ -442,3 +442,79 @@ describe("Public-signal-feeds commercial fulfillment, dispute revocation & agent
     }
   });
 });
+
+describe("Purchased recurring feed scope and truthful delivery", () => {
+  function paidFeed(db, sku, token) {
+    db.prepare("INSERT INTO realized_payments VALUES (?,?,?,?,?,?,?,?,?,?,NULL,0,?)")
+      .run("cs_"+token,"evt_"+token,"pi_"+token,sku,sku==="motus_daily_feed_79mo"?7900:9900,
+        "usd","paid",null,null,token,"2026-12-24T00:00:00Z");
+  }
+  function delivery(db,token) {
+    return db.prepare("SELECT fulfilled_at FROM realized_payments WHERE fulfillment_token=?").get(token).fulfilled_at;
+  }
+  it("MOTUS page and download refuse non-purchased capital and awards feeds", async () => {
+    const {db,env}=createTestEnv();
+    paidFeed(db,"motus_daily_feed_79mo","scope_motus");
+    const page=await worker.fetch(new Request("https://signals.estcheck.com/fulfill?session_id=cs_scope_motus"),env);
+    const html=await page.text();
+    assert.match(html,/stream=motus/);
+    assert.match(html,/stream=bmc35/);
+    assert.doesNotMatch(html,/stream=formd|stream=awards/);
+    for(const stream of ["formd","awards","unknown"]) {
+      const r=await worker.fetch(new Request("https://signals.estcheck.com/fulfill/download?token=scope_motus&format=json&stream="+stream),env);
+      assert.notEqual(r.status,200);
+      assert.equal(delivery(db,"scope_motus"),null);
+    }
+    const response=await worker.fetch(new Request("https://signals.estcheck.com/fulfill/download?token=scope_motus&format=json&stream=bmc35"),env);
+    assert.equal(response.status,200);
+    assert.equal((await response.json()).stream,"bmc35");
+    assert.ok(delivery(db,"scope_motus"));
+  });
+  it("Form D default resolves to actual purchased SEC feed, not MOTUS", async () => {
+    const {db,env}=createTestEnv();
+    paidFeed(db,"formd_daily_feed_99mo","scope_formd");
+    const page=await worker.fetch(new Request("https://signals.estcheck.com/fulfill?session_id=cs_scope_formd"),env);
+    const html=await page.text();
+    assert.match(html,/stream=formd/);
+    assert.doesNotMatch(html,/stream=motus|stream=bmc35|stream=awards/);
+    const denied=await worker.fetch(new Request("https://signals.estcheck.com/fulfill/download?token=scope_formd&stream=motus&format=json"),env);
+    assert.equal(denied.status,403);
+    assert.equal(delivery(db,"scope_formd"),null);
+    const resp=await worker.fetch(new Request("https://signals.estcheck.com/fulfill/download?token=scope_formd&format=json"),env);
+    assert.equal(resp.status,200);
+    const body=await resp.json();
+    assert.equal(body.stream,"formd");
+    assert.equal(body.rows[0].cik,"1234567");
+    assert.ok(delivery(db,"scope_formd"));
+  });
+  it("invalid format, empty archive and failed query never mark paid subscription fulfilled", async () => {
+    const {db,env}=createTestEnv();
+    paidFeed(db,"formd_daily_feed_99mo","scope_empty");
+    const url="https://signals.estcheck.com/fulfill/download?token=scope_empty&stream=formd";
+    let r=await worker.fetch(new Request(url+"&format=pdf"),env);
+    assert.equal(r.status,400);
+    assert.equal(delivery(db,"scope_empty"),null);
+    db.exec("DELETE FROM form_d_filings");
+    r=await worker.fetch(new Request(url+"&format=json"),env);
+    assert.equal(r.status,503);
+    assert.equal(delivery(db,"scope_empty"),null);
+    db.exec("DROP TABLE form_d_filings");
+    r=await worker.fetch(new Request(url+"&format=csv"),env);
+    assert.equal(r.status,503);
+    assert.equal(r.headers.get("cache-control"),"private, no-store");
+    assert.equal(delivery(db,"scope_empty"),null);
+  });
+  it("duplicate successful downloads do not add delivery events", async () => {
+    const {db,env}=createTestEnv();
+    paidFeed(db,"formd_daily_feed_99mo","scope_repeat");
+    const url="https://signals.estcheck.com/fulfill/download?token=scope_repeat&stream=formd&format=json";
+    const first=await worker.fetch(new Request(url),env);
+    assert.equal(first.status,200);
+    const stamp=delivery(db,"scope_repeat");
+    assert.ok(stamp);
+    const second=await worker.fetch(new Request(url),env);
+    assert.equal(second.status,200);
+    assert.equal(delivery(db,"scope_repeat"),stamp);
+    assert.equal(db.prepare("SELECT count(*) AS c FROM commercial_funnel_events WHERE stage='REPORT_DELIVERED'").get().c,1);
+  });
+});
