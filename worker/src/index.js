@@ -32,7 +32,7 @@ import {
   summarizeCommercialFunnel,
   summarizeTelemetryRows,
 } from "./telemetryConversion.js";
-const VER = "2.4.0";
+const VER = "2.4.1";
 const SEC_UA = "DWS-Public-Signals/2.0 (dennisl@dwsoffshorepartners.com)";
 const DOT_UA = "DWS-Public-Signals/2.0";
 const INDEXNOW_KEY = "e8c4f19b7a2d4c6e91f0b3a8d5e72c14";
@@ -385,15 +385,17 @@ async function getSignalsTelemetrySummary(env) {
   const empty = { organic_external: 0, excluded: 0, directory_probe_calls: 0, substantive_tool_calls_organic: 0, by_event_type_organic: {}, by_tool_organic: {} };
   try {
     if (!env || !env.DB || typeof env.DB.prepare !== "function") return empty;
-    const [tot, byEvent, byTool] = await Promise.all([
+    const [tot, byEvent, byTool, recentCalls] = await Promise.all([
       env.DB.prepare("SELECT traffic_class, count(*) AS c FROM mcp_telemetry_events GROUP BY traffic_class").all(),
       env.DB.prepare("SELECT event_type, count(*) AS c FROM mcp_telemetry_events WHERE traffic_class='organic_external' GROUP BY event_type").all(),
       env.DB.prepare("SELECT tool_name, count(*) AS c FROM mcp_telemetry_events WHERE traffic_class='organic_external' AND tool_name IS NOT NULL GROUP BY tool_name").all(),
+      env.DB.prepare("SELECT observed_utc, tool_name FROM mcp_telemetry_events WHERE traffic_class='organic_external' AND event_type='tools_call' AND tool_name IS NOT NULL ORDER BY observed_utc DESC LIMIT 2000").all(),
     ]);
     return summarizeTelemetryRows({
       trafficRows: tot?.results || [],
       eventTypeRows: byEvent?.results || [],
       toolRows: byTool?.results || [],
+      callRows: recentCalls?.results || [],
     });
   } catch {
     return empty;
@@ -428,12 +430,34 @@ async function getCommercialFunnelSummary(env, telemetrySummary, paymentSummary)
     await env.DB.prepare(
       "CREATE TABLE IF NOT EXISTS commercial_funnel_events (id INTEGER PRIMARY KEY AUTOINCREMENT, observed_utc TEXT NOT NULL, stage TEXT NOT NULL, sku TEXT, source_tool TEXT, continuation_id TEXT, traffic_class TEXT NOT NULL, host_hint TEXT)",
     ).run();
-    const [stagesRes, bySkuRes, byToolRes] = await Promise.all([
+    const [stagesRes, bySkuRes, byToolRes, attribution] = await Promise.all([
       env.DB.prepare("SELECT stage, count(*) AS c FROM commercial_funnel_events WHERE traffic_class='organic_external' GROUP BY stage").all(),
       env.DB.prepare("SELECT sku, stage, count(*) AS c FROM commercial_funnel_events WHERE traffic_class='organic_external' AND sku IS NOT NULL GROUP BY sku, stage").all(),
       env.DB.prepare("SELECT source_tool, stage, count(*) AS c FROM commercial_funnel_events WHERE traffic_class='organic_external' AND source_tool IS NOT NULL GROUP BY source_tool, stage").all(),
+      // Count each tracked SKU journey once, preserving strict stage ordering even on repeat clicks or repeat purchases.
+      env.DB.prepare(`
+        WITH journeys AS (
+          SELECT continuation_id, sku,
+            MIN(CASE WHEN stage='OFFER_PRESENTED' THEN id END) AS offered,
+            MIN(CASE WHEN stage='CHECKOUT_REDIRECTED' THEN id END) AS redirected,
+            MIN(CASE WHEN stage='CHECKOUT_STARTED' THEN id END) AS started,
+            MIN(CASE WHEN stage='CHECKOUT_EXPIRED' THEN id END) AS expired,
+            MAX(CASE WHEN stage='PAYMENT_CONFIRMED' THEN id END) AS paid
+          FROM commercial_funnel_events
+          WHERE traffic_class='organic_external' AND continuation_id IS NOT NULL AND sku IS NOT NULL
+          GROUP BY continuation_id, sku
+        )
+        SELECT
+          COUNT(redirected) AS redirects,
+          COUNT(started) AS starts,
+          COUNT(CASE WHEN expired > started THEN 1 END) AS expired,
+          COUNT(CASE WHEN paid > started THEN 1 END) AS converted,
+          COUNT(CASE WHEN paid > started AND started > offered THEN 1 END) AS from_offer
+        FROM journeys
+      `).first(),
     ]);
     return summarizeCommercialFunnel({
+      attribution,
       funnelRows: stagesRes?.results || [],
       bySkuRows: bySkuRes?.results || [],
       byToolRows: byToolRes?.results || [],
@@ -1025,7 +1049,8 @@ export default {
       }
       await recordFunnelEvent(env, { stage: "OFFER_FOLLOWED", sku: resolved.sku, sourceTool: tool, continuationId: resolved.continuationId, req });
       if (resolved.isStripeCheckout) {
-        await recordFunnelEvent(env, { stage: "CHECKOUT_STARTED", sku: resolved.sku, sourceTool: tool, continuationId: resolved.continuationId, req });
+        // Honest stage semantics: a redirect click records CHECKOUT_REDIRECTED, NOT CHECKOUT_STARTED.
+        await recordFunnelEvent(env, { stage: "CHECKOUT_REDIRECTED", sku: resolved.sku, sourceTool: tool, continuationId: resolved.continuationId, req });
       }
       return new Response(null, {
         status: 302,
@@ -1064,10 +1089,27 @@ export default {
           ).bind(s.id, ev.id, s.payment_intent||null, sku, Number(s.amount_total||0), s.currency||"usd", s.payment_status, customerEmail, cf||null, tok, new Date().toISOString()).run();
           if ((insertRes?.meta?.changes ?? 0) > 0) {
             const cid = sanitizeContinuationId(s.client_reference_id);
+            await recordFunnelEvent(env, { stage: "CHECKOUT_STARTED", sku, continuationId: cid, trafficClassOverride: "organic_external" });
             await recordFunnelEvent(env, { stage: "PAYMENT_CONFIRMED", sku, continuationId: cid, trafficClassOverride: "organic_external" });
             if (priorPaidCount > 0) {
               await recordFunnelEvent(env, { stage: "RETURNING_PURCHASE", sku, continuationId: cid, trafficClassOverride: "organic_external" });
             }
+          }
+        }
+      } else if (ev.type === "checkout.session.expired") {
+        const s = ev.data?.object || {};
+        const sku = s.metadata?.offer || "unknown";
+        if (SKUS.has(sku) && ev.id) {
+          await env.DB.prepare(
+            "CREATE TABLE IF NOT EXISTS processed_stripe_events (stripe_event_id TEXT PRIMARY KEY, event_type TEXT NOT NULL, observed_utc TEXT NOT NULL)",
+          ).run();
+          const dedup = await env.DB.prepare(
+            "INSERT OR IGNORE INTO processed_stripe_events (stripe_event_id, event_type, observed_utc) VALUES (?,?,?)",
+          ).bind(String(ev.id), ev.type, new Date().toISOString()).run();
+          if ((dedup?.meta?.changes ?? 0) > 0) {
+            const cid = sanitizeContinuationId(s.client_reference_id);
+            await recordFunnelEvent(env, { stage: "CHECKOUT_STARTED", sku, continuationId: cid, trafficClassOverride: "organic_external" });
+            await recordFunnelEvent(env, { stage: "CHECKOUT_EXPIRED", sku, continuationId: cid, trafficClassOverride: "organic_external" });
           }
         }
       } else if (ev.type === "charge.refunded") {
