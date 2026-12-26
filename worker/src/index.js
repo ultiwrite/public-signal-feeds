@@ -88,25 +88,37 @@ async function verifyStripeSig(rawBody, sigHeader, secret) {
 }
 
 const SOCRATA_RETRY_STATUSES = new Set([429, 500, 502, 503, 504]);
+const SOCRATA_MAX_RETRY_WAIT_MS = 1500;
 async function socrata(ds, params, { maxRetries = 2, baseDelayMs = 300 } = {}) {
   const url = "https://data.transportation.gov/resource/" + ds + ".json?" + new URLSearchParams(params).toString();
-  let lastErr = null;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    let r;
     try {
-      const r = await fetch(url, { headers: { "user-agent": DOT_UA, accept: "application/json" } });
-      if (r.ok) return r.json();
-      lastErr = new Error("Socrata " + ds + " HTTP " + r.status);
-      if (!SOCRATA_RETRY_STATUSES.has(r.status) || attempt === maxRetries) throw lastErr;
-      const ra = Number(r.headers.get("retry-after"));
-      const delay = Number.isFinite(ra) && ra > 0 ? Math.min(ra * 1000, 1500) : baseDelayMs * (attempt + 1);
-      await defaultSleep(delay);
+      r = await fetch(url, { headers: { "user-agent": DOT_UA, accept: "application/json" } });
     } catch (err) {
-      lastErr = err;
-      if (attempt === maxRetries) throw lastErr;
+      if (attempt === maxRetries) throw err;
       await defaultSleep(baseDelayMs * (attempt + 1));
+      continue;
     }
+    if (r.ok) return r.json();
+    const err = new Error("Socrata " + ds + " HTTP " + r.status);
+    // Permanent HTTP failures must not fall into the network retry catch.
+    if (!SOCRATA_RETRY_STATUSES.has(r.status) || attempt === maxRetries) throw err;
+    const raw = r.headers.get("retry-after")?.trim();
+    let wait = baseDelayMs * (attempt + 1);
+    if (raw) {
+      const delta = /^\d+$/.test(raw) ? Number(raw) * 1000 : Date.parse(raw) - Date.now();
+      if (delta >= 0) wait = Math.max(wait, delta);
+    }
+    // Never retry earlier than a provider's requested wait. Defer oversized waits
+    // to the existing failed/retryable ingestion path rather than shortening them.
+    if (wait > SOCRATA_MAX_RETRY_WAIT_MS) {
+      err.message += "; deferred: Retry-After exceeds bounded in-run wait";
+      throw err;
+    }
+    await defaultSleep(wait);
   }
-  throw lastErr || new Error("Socrata " + ds + " request failed");
+  throw new Error("Socrata " + ds + " request failed");
 }
 
 async function putR2(env, prefix, text) {
