@@ -59,6 +59,19 @@ const BACKFILL_SCOPE_CONTRACT = {
   formats: ["csv", "json"],
 };
 const SKUS = new Set(["single_entity_dossier_15","custom_backfill_extract_49","motus_daily_feed_79mo","formd_daily_feed_99mo","institutional-archive-license"]);
+// Paid feed entitlements must match the advertised product. Retain the
+// existing institutional archive scope; one-time dossier/backfill use their
+// own validated fulfillment paths below.
+const PAID_FEED_STREAMS = Object.freeze({
+  motus_daily_feed_79mo: Object.freeze(["motus", "bmc35"]),
+  formd_daily_feed_99mo: Object.freeze(["formd"]),
+  "institutional-archive-license": Object.freeze(["motus", "bmc35", "formd", "awards"]),
+});
+const PAID_FEED_LABELS = Object.freeze({
+  motus: "FMCSA MOTUS events", bmc35: "BMC-35 cancellations",
+  formd: "SEC Form D filings", awards: "Federal prime awards",
+});
+
 
 const esc = v => String(v ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;");
 const scopedBackfillNotice = stream => {
@@ -1168,13 +1181,18 @@ export default {
         view.headers.set("referrer-policy","no-referrer");
         return view;
       }
-      const view = htmlR(page("Instant Verified Download — DWS Public Signals","Verified paid fulfillment","<div class='c'><span class='p o'>PAYMENT VERIFIED · INSTANT FULFILLMENT</span><h1>Order Confirmed: "+esc(rec.product_sku)+"</h1><p>Amount captured: <strong>$"+(rec.amount_cents/100).toFixed(2)+" USD</strong> · Scope: <code>"+esc(rec.custom_input||"All states / full universe")+"</code></p><div style='margin-top:16px;display:flex;flex-wrap:wrap;gap:10px'><a class='btn' href='/fulfill/download?token="+tok+"&stream=motus&format=csv'>Download Complete MOTUS CSV</a><a class='btn' href='/fulfill/download?token="+tok+"&stream=bmc35&format=csv'>Download Pending BMC-35 Cancellations CSV</a><a class='btn' href='/fulfill/download?token="+tok+"&stream=formd&format=csv'>Download Complete SEC Form D CSV</a><a class='btn s' href='/fulfill/download?token="+tok+"&stream=awards&format=csv'>Download Federal Prime Awards CSV</a></div><p class='m' style='margin-top:14px'>Bookmark this fulfillment URL. Your download token provides direct CSV/JSON export with SHA-256 source provenance receipts.</p></div>"));
+      const allowedStreams = PAID_FEED_STREAMS[rec.product_sku] || [];
+      const buttons = allowedStreams.map(name =>
+        "<a class='btn' href='/fulfill/download?token="+tok+"&amp;stream="+name+"&amp;format=csv'>Download "+esc(PAID_FEED_LABELS[name])+" CSV</a> " +
+        "<a class='btn s' href='/fulfill/download?token="+tok+"&amp;stream="+name+"&amp;format=json'>JSON</a>"
+      ).join(" ");
+      const view = htmlR(page("Instant Verified Download — DWS Public Signals","Verified paid fulfillment","<div class='c'><span class='p o'>PAYMENT VERIFIED · SCOPED FEED</span><h1>Order Confirmed: "+esc(rec.product_sku)+"</h1><p>Amount captured: <strong>$"+(rec.amount_cents/100).toFixed(2)+" USD</strong> · Purchased streams: <code>"+esc(allowedStreams.join(", "))+"</code></p><div style='margin-top:16px;display:flex;flex-wrap:wrap;gap:10px'>"+buttons+"</div><p class='m' style='margin-top:14px'>Downloads contain the latest available archived records for your purchased streams, up to 5,000 rows per feed (2,000 for awards). Check archive coverage; a missing or failed export does not count as delivery. Bookmark this private fulfillment URL.</p></div>"));
       view.headers.set("cache-control", "private, no-store");
       view.headers.set("referrer-policy", "no-referrer");
       return view;
     }
     if (p === "/fulfill/download") {
-      const tok = (u.searchParams.get("token")||"").trim(), stream = u.searchParams.get("stream")||"motus", fmt = u.searchParams.get("format")||"csv";
+      const tok = (u.searchParams.get("token")||"").trim(), requestedStream = u.searchParams.get("stream"), fmt = u.searchParams.get("format")||"csv";
       const rec = await env.DB.prepare("SELECT * FROM realized_payments WHERE fulfillment_token = ? AND payment_status='paid'").bind(tok).first();
       if (!rec||!SKUS.has(rec.product_sku)||rec.refunded_cents>0) return jsonR({ ok:false, error:"invalid_or_unpaid_token" }, 403, { "cache-control": "private, no-store" });
       const wasUnfulfilled = !rec.fulfilled_at;
@@ -1188,17 +1206,37 @@ export default {
         if (resp.status === 200 && wasUnfulfilled) await recordFunnelEvent(env, { stage: "REPORT_DELIVERED", sku: rec.product_sku, trafficClassOverride: "organic_external" });
         return resp;
       }
-      await env.DB.prepare("UPDATE realized_payments SET fulfilled_at = COALESCE(fulfilled_at, ?) WHERE fulfillment_token = ?").bind(new Date().toISOString(), tok).run();
-      if (wasUnfulfilled) await recordFunnelEvent(env, { stage: "REPORT_DELIVERED", sku: rec.product_sku, trafficClassOverride: "organic_external" });
+      const allowedStreams = PAID_FEED_STREAMS[rec.product_sku] || [];
+      const stream = requestedStream === null ? allowedStreams[0] : requestedStream;
+      const privateHeaders = { "cache-control": "private, no-store", "referrer-policy": "no-referrer" };
+      if (!allowedStreams.includes(stream)) return jsonR({ ok:false, error:"stream_not_purchased" }, 403, privateHeaders);
+      if (fmt !== "csv" && fmt !== "json") return jsonR({ ok:false, error:"unsupported_format" }, 400, privateHeaders);
       let rows = [];
-      if (stream === "bmc35") rows = (await env.DB.prepare("SELECT * FROM motus_pending_cancellations ORDER BY cancl_effective_date ASC, COALESCE(power_units,0) DESC LIMIT 5000").all()).results;
-      else if (stream === "formd") rows = (await env.DB.prepare("SELECT * FROM form_d_filings ORDER BY file_date DESC, COALESCE(total_offering_usd,0) DESC LIMIT 5000").all()).results;
-      else if (stream === "awards") rows = (await env.DB.prepare("SELECT * FROM federal_awards ORDER BY start_date DESC, award_amount_usd DESC LIMIT 2000").all()).results;
-      else rows = (await env.DB.prepare("SELECT * FROM motus_events ORDER BY event_date DESC, COALESCE(power_units,0) DESC LIMIT 5000").all()).results;
-      if (fmt === "json") return jsonR({ order_sku: rec.product_sku, stream, count: rows.length, rows }, 200, { "cache-control": "private, no-store", "referrer-policy": "no-referrer" });
-      if (!rows.length) return new Response("no_rows", { headers: { "content-type": "text/plain", "cache-control": "private, no-store", "referrer-policy": "no-referrer" } });
-      const cols = Object.keys(rows[0]);
-      return new Response([cols.join(","), ...rows.map(r => cols.map(k => csv(r[k])).join(","))].join("\n"), { headers: { "content-type": "text/csv; charset=utf-8", "content-disposition": 'attachment; filename="dws-paid-'+stream+'-'+ymdI(0)+'.csv"', "cache-control": "private, no-store", "referrer-policy": "no-referrer" } });
+      try {
+        if (stream === "bmc35") rows = (await env.DB.prepare("SELECT * FROM motus_pending_cancellations ORDER BY cancl_effective_date ASC, COALESCE(power_units,0) DESC LIMIT 5000").all()).results;
+        else if (stream === "formd") rows = (await env.DB.prepare("SELECT * FROM form_d_filings ORDER BY file_date DESC, COALESCE(total_offering_usd,0) DESC LIMIT 5000").all()).results;
+        else if (stream === "awards") rows = (await env.DB.prepare("SELECT * FROM federal_awards ORDER BY start_date DESC, award_amount_usd DESC LIMIT 2000").all()).results;
+        else if (stream === "motus") rows = (await env.DB.prepare("SELECT * FROM motus_events ORDER BY event_date DESC, COALESCE(power_units,0) DESC LIMIT 5000").all()).results;
+      } catch {
+        return jsonR({ ok:false, error:"archive_query_unavailable" }, 503, privateHeaders);
+      }
+      if (!Array.isArray(rows) || !rows.length) return jsonR({ ok:false, error:"archive_records_unavailable" }, 503, privateHeaders);
+      // Construct the export before recording successful fulfillment. The
+      // conditional update emits delivery only on the first successful build.
+      let response;
+      if (fmt === "json") response = jsonR({ order_sku: rec.product_sku, stream, count: rows.length, rows }, 200, privateHeaders);
+      else {
+        const cols = Object.keys(rows[0]);
+        response = new Response([cols.join(","), ...rows.map(r => cols.map(k => csv(r[k])).join(","))].join("\n"), { headers: { "content-type": "text/csv; charset=utf-8", "content-disposition": 'attachment; filename="dws-paid-'+stream+'-'+ymdI(0)+'.csv"', ...privateHeaders } });
+      }
+      const marked = await env.DB.prepare("UPDATE realized_payments SET fulfilled_at = ? WHERE fulfillment_token = ? AND fulfilled_at IS NULL AND payment_status='paid' AND COALESCE(refunded_cents,0)=0").bind(new Date().toISOString(), tok).run();
+      if ((marked?.meta?.changes ?? 0) > 0) await recordFunnelEvent(env, { stage: "REPORT_DELIVERED", sku: rec.product_sku, trafficClassOverride: "organic_external" });
+      else {
+        // A concurrent refund/dispute may have revoked the order during export.
+        const stillPaid = await env.DB.prepare("SELECT fulfilled_at FROM realized_payments WHERE fulfillment_token=? AND payment_status='paid' AND COALESCE(refunded_cents,0)=0").bind(tok).first();
+        if (!stillPaid?.fulfilled_at) return jsonR({ ok:false, error:"order_unavailable" }, 403, privateHeaders);
+      }
+      return response;
     }
 
     // Operational 8-Stage Commercial Funnel Query Endpoint
