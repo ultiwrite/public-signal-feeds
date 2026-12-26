@@ -428,12 +428,28 @@ async function getCommercialFunnelSummary(env, telemetrySummary, paymentSummary)
     await env.DB.prepare(
       "CREATE TABLE IF NOT EXISTS commercial_funnel_events (id INTEGER PRIMARY KEY AUTOINCREMENT, observed_utc TEXT NOT NULL, stage TEXT NOT NULL, sku TEXT, source_tool TEXT, continuation_id TEXT, traffic_class TEXT NOT NULL, host_hint TEXT)",
     ).run();
-    const [stagesRes, bySkuRes, byToolRes] = await Promise.all([
+    const [stagesRes, bySkuRes, byToolRes, attribution] = await Promise.all([
       env.DB.prepare("SELECT stage, count(*) AS c FROM commercial_funnel_events WHERE traffic_class='organic_external' GROUP BY stage").all(),
       env.DB.prepare("SELECT sku, stage, count(*) AS c FROM commercial_funnel_events WHERE traffic_class='organic_external' AND sku IS NOT NULL GROUP BY sku, stage").all(),
       env.DB.prepare("SELECT source_tool, stage, count(*) AS c FROM commercial_funnel_events WHERE traffic_class='organic_external' AND source_tool IS NOT NULL GROUP BY source_tool, stage").all(),
+      // Count each tracked SKU journey once, even on repeat clicks or purchases.
+      env.DB.prepare(`
+        WITH journeys AS (
+          SELECT continuation_id, sku,
+            MIN(CASE WHEN stage='OFFER_PRESENTED' THEN id END) AS offered,
+            MIN(CASE WHEN stage='CHECKOUT_STARTED' THEN id END) AS started,
+            MAX(CASE WHEN stage='PAYMENT_CONFIRMED' THEN id END) AS paid
+          FROM commercial_funnel_events
+          WHERE traffic_class='organic_external' AND continuation_id IS NOT NULL AND sku IS NOT NULL
+          GROUP BY continuation_id, sku
+        )
+        SELECT COUNT(started) AS starts, COUNT(CASE WHEN paid > started THEN 1 END) AS converted,
+          COUNT(CASE WHEN paid > started AND started > offered THEN 1 END) AS from_offer
+        FROM journeys
+      `).first(),
     ]);
     return summarizeCommercialFunnel({
+      attribution,
       funnelRows: stagesRes?.results || [],
       bySkuRows: bySkuRes?.results || [],
       byToolRows: byToolRes?.results || [],
