@@ -274,6 +274,7 @@ export function buildUsdotCommercialOptions({
 }
 
 export function summarizeCommercialFunnel({
+  attribution = null,
   funnelRows = [],
   bySkuRows = [],
   byToolRows = [],
@@ -292,7 +293,11 @@ export function summarizeCommercialFunnel({
   const realizedCashUsd = Number(paymentSummary?.realized_cash_usd || 0);
 
   const effectiveSubstantive = Math.max(stages.SUBSTANTIVE_TOOL_USE, historicalSubstantiveCalls);
-  const effectivePaid = Math.max(stages.PAYMENT_CONFIRMED, verifiedPaidOrders);
+  const tracked = {
+    starts: Number(attribution?.starts || 0),
+    converted: Number(attribution?.converted || 0),
+    from_offer: Number(attribution?.from_offer || 0),
+  };
 
   const safeRate = (num, den) => (den > 0 ? Number((num / den).toFixed(4)) : 0);
 
@@ -317,14 +322,15 @@ export function summarizeCommercialFunnel({
       ...stages,
       SUBSTANTIVE_TOOL_USE_INSTRUMENTED: stages.SUBSTANTIVE_TOOL_USE,
       SUBSTANTIVE_TOOL_USE_TOTAL_HISTORICAL: effectiveSubstantive,
-      PAYMENT_CONFIRMED_VERIFIED_LEDGER: effectivePaid,
+      PAYMENT_CONFIRMED_VERIFIED_LEDGER: verifiedPaidOrders,
     },
+    tracked_checkout_journeys: tracked,
     conversion_rates: {
       substantive_to_qualified_escalation: safeRate(stages.QUALIFIED_ESCALATION, stages.SUBSTANTIVE_TOOL_USE),
       offer_presented_to_followed: safeRate(stages.OFFER_FOLLOWED, stages.OFFER_PRESENTED),
       followed_to_checkout_started: safeRate(stages.CHECKOUT_STARTED, stages.OFFER_FOLLOWED),
-      checkout_started_to_paid: safeRate(effectivePaid, stages.CHECKOUT_STARTED),
-      substantive_to_paid_overall: safeRate(effectivePaid, effectiveSubstantive),
+      checkout_started_to_paid: safeRate(tracked.converted, tracked.starts),
+      substantive_to_paid_overall: safeRate(tracked.from_offer, stages.SUBSTANTIVE_TOOL_USE),
     },
     strict_cash_basis: {
       verified_paid_orders: verifiedPaidOrders,
