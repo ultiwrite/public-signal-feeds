@@ -398,13 +398,13 @@ describe("Public-signal-feeds commercial fulfillment, dispute revocation & agent
     const cardResp = await worker.fetch(new Request("https://signals.estcheck.com/.well-known/mcp/server-card.json"), env);
     assert.equal(cardResp.status, 200);
     const card = await cardResp.json();
-    assert.equal(card.version, "2.3.3");
+    assert.equal(card.version, "2.4.0");
     assert.equal(card.commercialOffers.customBackfillScopeContract.price_usd, 49);
     assert.deepEqual(card.commercialOffers.customBackfillScopeContract.supported_streams, ["motus", "bmc35", "formd", "awards"]);
 
     const llmsResp = await worker.fetch(new Request("https://signals.estcheck.com/llms.txt"), env);
     const llmsText = await llmsResp.text();
-    assert.match(llmsText, /Version: 2\.3\.3/);
+    assert.match(llmsText, /Version: 2\.4\.0/);
     assert.match(llmsText, /stream=<motus\|bmc35\|formd\|awards>/);
 
     const initResp = await worker.fetch(
@@ -416,7 +416,7 @@ describe("Public-signal-feeds commercial fulfillment, dispute revocation & agent
       env,
     );
     const initJson = await initResp.json();
-    assert.equal(initJson.result.serverInfo.version, "2.3.3");
+    assert.equal(initJson.result.serverInfo.version, "2.4.0");
     assert.match(initJson.result.instructions, /5,000 rows \(\$49\)/);
 
     for (const [toolName, expectedStream] of [

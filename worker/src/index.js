@@ -21,12 +21,18 @@ import {
   parseCustomBackfillScope,
 } from "./backfillScope.js";
 import {
+  buildCommercialContinuation,
   buildUltiwriteEscalationHint,
   buildUsdotCommercialOptions,
   classifySignalsTrafficWithTool,
+  generateContinuationId,
+  isValidFunnelStage,
+  resolveTrackedContinueRedirect,
+  sanitizeContinuationId,
+  summarizeCommercialFunnel,
   summarizeTelemetryRows,
 } from "./telemetryConversion.js";
-const VER = "2.3.3";
+const VER = "2.4.0";
 const SEC_UA = "DWS-Public-Signals/2.0 (dennisl@dwsoffshorepartners.com)";
 const DOT_UA = "DWS-Public-Signals/2.0";
 const INDEXNOW_KEY = "e8c4f19b7a2d4c6e91f0b3a8d5e72c14";
@@ -394,6 +400,51 @@ async function getSignalsTelemetrySummary(env) {
   }
 }
 
+async function recordFunnelEvent(env, { stage, sku = null, sourceTool = null, continuationId = null, req = null, trafficClassOverride = null }) {
+  try {
+    if (!env || !env.DB || typeof env.DB.prepare !== "function") return;
+    if (!isValidFunnelStage(stage)) return;
+    await env.DB.prepare(
+      "CREATE TABLE IF NOT EXISTS commercial_funnel_events (id INTEGER PRIMARY KEY AUTOINCREMENT, observed_utc TEXT NOT NULL, stage TEXT NOT NULL, sku TEXT, source_tool TEXT, continuation_id TEXT, traffic_class TEXT NOT NULL, host_hint TEXT)",
+    ).run();
+    const safeSku = sku ? String(sku).replace(/[^a-z0-9_-]/gi, "").slice(0, 64) : null;
+    const safeTool = sourceTool ? String(sourceTool).replace(/[^a-z0-9_]/gi, "").slice(0, 64) : null;
+    const safeCid = sanitizeContinuationId(continuationId);
+    const trafficClass = trafficClassOverride || classifySignalsTraffic(req, safeTool);
+    const hostHint = req ? inferSignalsHostHint(req) : "webhook_or_system";
+    await env.DB.prepare(
+      "INSERT INTO commercial_funnel_events (observed_utc, stage, sku, source_tool, continuation_id, traffic_class, host_hint) VALUES (?,?,?,?,?,?,?)",
+    ).bind(new Date().toISOString(), stage, safeSku, safeTool, safeCid, trafficClass, hostHint).run();
+  } catch {
+    // Strictly fail-open: funnel instrumentation never interrupts MCP, checkout, or fulfillment.
+  }
+}
+
+async function getCommercialFunnelSummary(env, telemetrySummary, paymentSummary) {
+  try {
+    if (!env || !env.DB || typeof env.DB.prepare !== "function") {
+      return summarizeCommercialFunnel({ telemetrySummary, paymentSummary });
+    }
+    await env.DB.prepare(
+      "CREATE TABLE IF NOT EXISTS commercial_funnel_events (id INTEGER PRIMARY KEY AUTOINCREMENT, observed_utc TEXT NOT NULL, stage TEXT NOT NULL, sku TEXT, source_tool TEXT, continuation_id TEXT, traffic_class TEXT NOT NULL, host_hint TEXT)",
+    ).run();
+    const [stagesRes, bySkuRes, byToolRes] = await Promise.all([
+      env.DB.prepare("SELECT stage, count(*) AS c FROM commercial_funnel_events WHERE traffic_class='organic_external' GROUP BY stage").all(),
+      env.DB.prepare("SELECT sku, stage, count(*) AS c FROM commercial_funnel_events WHERE traffic_class='organic_external' AND sku IS NOT NULL GROUP BY sku, stage").all(),
+      env.DB.prepare("SELECT source_tool, stage, count(*) AS c FROM commercial_funnel_events WHERE traffic_class='organic_external' AND source_tool IS NOT NULL GROUP BY source_tool, stage").all(),
+    ]);
+    return summarizeCommercialFunnel({
+      funnelRows: stagesRes?.results || [],
+      bySkuRows: bySkuRes?.results || [],
+      byToolRows: byToolRes?.results || [],
+      telemetrySummary,
+      paymentSummary,
+    });
+  } catch {
+    return summarizeCommercialFunnel({ telemetrySummary, paymentSummary });
+  }
+}
+
 async function getStats(env) {
   const [m, f, ms, ma, bmc, aw, pay, curs, runs, tel] = await Promise.all([
     env.DB.prepare("SELECT count(*) AS c, max(event_date) AS d FROM motus_events").first(),
@@ -407,14 +458,17 @@ async function getStats(env) {
     env.DB.prepare("SELECT source,finished_at,records_upserted,payload_sha256,status FROM harvest_runs ORDER BY started_at DESC LIMIT 8").all(),
     getSignalsTelemetrySummary(env)
   ]);
+  const paymentSummary = { paid_orders: pay?.cnt||0, realized_cash_usd: (pay?.net_cents||0) / 100 };
+  const commercial_funnel = await getCommercialFunnelSummary(env, tel, paymentSummary);
   return {
     motus_total: m?.c||0, motus_latest: m?.d||null, motus_susp: ms?.c||0, motus_auth: ma?.c||0,
     bmc35_pending: bmc?.c||0,
     formd_total: f?.c||0, formd_latest: f?.d||null, formd_usd: f?.s||0,
     awards_total: aw?.c||0, awards_usd: aw?.s||0,
-    paid_orders: pay?.cnt||0, realized_cash_usd: (pay?.net_cents||0) / 100,
+    paid_orders: paymentSummary.paid_orders, realized_cash_usd: paymentSummary.realized_cash_usd,
     cursors: curs?.results||[], runs: runs?.results||[],
-    mcp_telemetry: tel
+    mcp_telemetry: tel,
+    commercial_funnel,
   };
 }
 
@@ -679,8 +733,15 @@ async function handleMcp(req, env) {
       scope_example: `stream=${stream} ${ymdI(14)}..${ymdI(0)}${a.state ? " state=" + String(a.state).trim().toUpperCase() : ""}`,
       scope_syntax: BACKFILL_SCOPE_CONTRACT.required_scope_syntax,
     });
+    const origin = new URL(req.url).origin || "https://signals.estcheck.com";
+    const recordQualified = async (sku, cid) => {
+      await recordFunnelEvent(env, { stage: "QUALIFIED_ESCALATION", sku, sourceTool: n, continuationId: cid, req });
+      await recordFunnelEvent(env, { stage: "OFFER_PRESENTED", sku, sourceTool: n, continuationId: cid, req });
+    };
     if (n === "lookup_usdot_motus") {
+      await recordFunnelEvent(env, { stage: "SUBSTANTIVE_TOOL_USE", sourceTool: n, req });
       const d = await lookupDot(a.usdot);
+      const cid = generateContinuationId(n, "single_entity_dossier_15");
       const commercial_options = buildUsdotCommercialOptions({
         usdot: d?.usdot_number ?? a.usdot,
         pay: PAY,
@@ -688,55 +749,225 @@ async function handleMcp(req, env) {
         ymdEnd: ymdI(0),
         scopeSyntax: BACKFILL_SCOPE_CONTRACT.required_scope_syntax,
         customBackfillSku: CUSTOM_BACKFILL_SKU,
+        origin,
+        continuationId: cid,
       });
+      const commercial_continuation = d?.found
+        ? buildCommercialContinuation({
+            origin,
+            toolName: n,
+            continuationId: cid,
+            establishedForFree: `Live FMCSA MOTUS check returned carrier census, ${d.active_insurance?.length ?? 0} active BIPD record(s), and ${d.pending_or_recent_suspensions?.length ?? 0} suspension notice(s) for USDOT ${d.usdot_number}.`,
+            unresolvedGap: "Point-in-time free lookup omits SHA-256 archived longitudinal CSV/JSON history, bank/settlement statement verification, and cross-document fraud inspection.",
+            whyPaidAddsValue: "Instant $15 SHA-256 archived dossier packages verifiable CSV/JSON evidence immediately; Ultiwrite ($199/$399/$699, first account investigation $0) reconciles statements, domain history, and liens.",
+            primaryOffer: {
+              sku: "single_entity_dossier_15",
+              price_usd: 15,
+              pricing_model: "one_time",
+              deliverable: "SHA-256 archived single-entity CSV + JSON dossier from FMCSA MOTUS & BMC-35 streams",
+              required_input: `Enter exact reference "${commercial_options.single_entity_dossier_15.reference}" at checkout`,
+              checkout_url: PAY.dossier_15,
+              retrieval_mechanism: "Instant redirect to https://signals.estcheck.com/fulfill?session_id={CHECKOUT_SESSION_ID} with CSV/JSON download token",
+            },
+            alternativeOffers: [
+              { sku: CUSTOM_BACKFILL_SKU, price_usd: 49, pricing_model: "one_time", deliverable: "Up to 5,000 scoped historical rows (CSV + JSON)", required_input: commercial_options.custom_backfill_extract_49.scope_example, checkout_url: PAY.backfill_49 },
+              { sku: "ultiwrite_investigation", price_usd: 199, pricing_model: "one_time_per_investigation_no_subscription", deliverable: "Full multi-document underwriting & fraud investigation (first eligible account investigation $0; tiers P1 $199 / P2 $399 / P3 $699)", required_input: "Carrier documents or entity packet via Ultiwrite web/MCP", checkout_url: "https://dwsoffshorepartners.com/request-access" },
+            ],
+          })
+        : null;
+      if (commercial_continuation) await recordQualified("single_entity_dossier_15", cid);
       return jsonR({ jsonrpc:"2.0", id, result:{ content:[
-        { type:"text", text: JSON.stringify({ ...d, commercial_options }, null, 2) },
+        { type:"text", text: JSON.stringify({ ...d, commercial_options, ...(commercial_continuation ? { commercial_continuation } : {}) }, null, 2) },
         { type:"text", text: signalsMd(`FMCSA MOTUS Lookup: USDOT ${d?.usdot_number ?? a.usdot}`, [
           d?.found ? `Carrier: ${d.census?.legal_name || "Pending Census"} (${d.census?.phy_state || "n/a"})` : "No record matched in live MOTUS query.",
           `Suspensions: ${d?.pending_or_recent_suspensions?.length ?? 0} · Active insurance records: ${d?.active_insurance?.length ?? 0}`,
-          `Archived USDOT dossier ($15): ${PAY.dossier_15} (ref: \`${commercial_options.single_entity_dossier_15.reference}\`) · Scoped backfill ($49): ${PAY.backfill_49} (\`${commercial_options.custom_backfill_extract_49.scope_example}\`).`,
+          `Archived USDOT dossier ($15): ${commercial_options.single_entity_dossier_15.tracked_continue_url} (ref: \`${commercial_options.single_entity_dossier_15.reference}\`) · Scoped backfill ($49): ${commercial_options.custom_backfill_extract_49.tracked_continue_url} (\`${commercial_options.custom_backfill_extract_49.scope_example}\`).`,
           `Full multi-document underwriting & fraud investigation: Ultiwrite (https://dwsoffshorepartners.com/ — one-time per-investigation pricing $199/$399/$699, first account investigation $0).`,
         ]) }
       ] } });
     }
     if (n === "query_motus_events") {
+      await recordFunnelEvent(env, { stage: "SUBSTANTIVE_TOOL_USE", sourceTool: n, req });
       const c=[], v=[]; if(a.event_type){c.push("event_type=?");v.push(a.event_type);} if(a.state){c.push("UPPER(phy_state)=UPPER(?)");v.push(String(a.state).trim());} if(Number.isFinite(Number(a.min_power_units))){c.push("COALESCE(power_units,0)>=?");v.push(Number(a.min_power_units));}
       const r = await env.DB.prepare("SELECT event_type,usdot_number,docket_number,legal_name,event_date,effective_date,phy_city,phy_state,power_units,add_date,min_cov_amount,incumbent_insurer,first_observed_utc,source_sha256 FROM motus_events " + (c.length?"WHERE "+c.join(" AND "):"") + " ORDER BY event_date DESC, COALESCE(power_units,0) DESC LIMIT ?").bind(...v,lim).all();
       const escalation = buildUltiwriteEscalationHint("Multi-document motor carrier underwriting, bank-statement & fraud investigation");
+      const bf = backfillHint("motus");
+      const cid = generateContinuationId(n, CUSTOM_BACKFILL_SKU);
+      const commercial_continuation = r.results.length > 0
+        ? buildCommercialContinuation({
+            origin,
+            toolName: n,
+            continuationId: cid,
+            establishedForFree: `Returned ${r.results.length} FMCSA MOTUS event row(s) with SHA-256 provenance (free cap: 100 rows).`,
+            unresolvedGap: "Free MCP sample is capped at 100 rows and does not include bulk CSV/JSON historical export or multi-document counterparty underwriting.",
+            whyPaidAddsValue: "Scoped $49 backfill delivers up to 5,000 archived rows in CSV + JSON with SHA-256 receipts; Ultiwrite investigates bank/COI/lien contradictions for high-value carriers.",
+            primaryOffer: {
+              sku: CUSTOM_BACKFILL_SKU,
+              price_usd: 49,
+              pricing_model: "one_time",
+              deliverable: "Up to 5,000 scoped historical FMCSA MOTUS rows in CSV + JSON",
+              required_input: `Enter scope "${bf.scope_example}" at checkout`,
+              checkout_url: PAY.backfill_49,
+              retrieval_mechanism: "Instant redirect to https://signals.estcheck.com/fulfill?session_id={CHECKOUT_SESSION_ID}",
+            },
+            alternativeOffers: [
+              { sku: "single_entity_dossier_15", price_usd: 15, pricing_model: "one_time", deliverable: "Single-carrier archived dossier (CSV + JSON)", required_input: "Exact USDOT number", checkout_url: PAY.dossier_15 },
+              { sku: "ultiwrite_investigation", price_usd: 199, pricing_model: "one_time_per_investigation_no_subscription", deliverable: "Full counterparty underwriting investigation ($0 first eligible investigation; P1 $199 / P2 $399 / P3 $699)", required_input: "Carrier documents/identifiers", checkout_url: "https://dwsoffshorepartners.com/request-access" },
+            ],
+          })
+        : null;
+      if (commercial_continuation) await recordQualified(CUSTOM_BACKFILL_SKU, cid);
       return jsonR({ jsonrpc:"2.0", id, result:{ content:[
-        { type:"text", text: JSON.stringify({ count:r.results.length, max_free_rows:100, commercial_export:backfillHint("motus"), counterparty_investigation_escalation: escalation, rows:r.results }, null, 2) },
-        { type:"text", text: signalsMd("FMCSA MOTUS Events", [`Returned **${r.results.length}** row(s) with SHA-256 archival provenance (free MCP cap: 100 rows).`, `Scoped CSV/JSON backfill up to 5,000 rows ($49): ${PAY.backfill_49} (scope: \`${backfillHint("motus").scope_example}\`).`, `Deep counterparty diligence & document forensics: Ultiwrite (${escalation.web_console}, one-time $199/$399/$699 per investigation).`]) }
+        { type:"text", text: JSON.stringify({ count:r.results.length, max_free_rows:100, commercial_export:bf, counterparty_investigation_escalation: escalation, ...(commercial_continuation ? { commercial_continuation } : {}), rows:r.results }, null, 2) },
+        { type:"text", text: signalsMd("FMCSA MOTUS Events", [`Returned **${r.results.length}** row(s) with SHA-256 archival provenance (free MCP cap: 100 rows).`, `Scoped CSV/JSON backfill up to 5,000 rows ($49): ${commercial_continuation ? commercial_continuation.recommended_offer.tracked_continue_url : PAY.backfill_49} (scope: \`${bf.scope_example}\`).`, `Deep counterparty diligence & document forensics: Ultiwrite (${escalation.web_console}, one-time $199/$399/$699 per investigation).`]) }
       ] } });
     }
     if (n === "query_pending_cancellations") {
+      await recordFunnelEvent(env, { stage: "SUBSTANTIVE_TOOL_USE", sourceTool: n, req });
       const c=[], v=[]; if(a.state){c.push("UPPER(phy_state)=UPPER(?)");v.push(String(a.state).trim());} if(Number.isFinite(Number(a.min_power_units))){c.push("COALESCE(power_units,0)>=?");v.push(Number(a.min_power_units));}
       const r = await env.DB.prepare("SELECT usdot_number,docket_number,legal_name,phy_city,phy_state,power_units,ins_form_code,insurance_company_name,max_cov_amount,cancl_effective_date,first_observed_utc FROM motus_pending_cancellations " + (c.length?"WHERE "+c.join(" AND "):"") + " ORDER BY cancl_effective_date ASC, COALESCE(power_units,0) DESC LIMIT ?").bind(...v,lim).all();
+      const bf = backfillHint("bmc35");
+      const escalation = buildUltiwriteEscalationHint("Motor-carrier pending BMC-35 cancellation & financial continuity investigation");
+      const cid = generateContinuationId(n, CUSTOM_BACKFILL_SKU);
+      const commercial_continuation = r.results.length > 0
+        ? buildCommercialContinuation({
+            origin,
+            toolName: n,
+            continuationId: cid,
+            establishedForFree: `Returned ${r.results.length} upcoming FMCSA BMC-35 cancellation notice(s) (free cap: 100 rows).`,
+            unresolvedGap: "Free extract stops at 100 rows and does not reconcile replacement COIs, processor revenue stability, or counterparty financials.",
+            whyPaidAddsValue: "Scoped $49 backfill exports up to 5,000 pending cancellations by state/window; Ultiwrite evaluates carrier continuity and COI document forensics.",
+            primaryOffer: {
+              sku: CUSTOM_BACKFILL_SKU,
+              price_usd: 49,
+              pricing_model: "one_time",
+              deliverable: "Up to 5,000 scoped BMC-35 pending cancellation rows (CSV + JSON)",
+              required_input: `Enter scope "${bf.scope_example}" at checkout`,
+              checkout_url: PAY.backfill_49,
+              retrieval_mechanism: "Instant redirect to https://signals.estcheck.com/fulfill?session_id={CHECKOUT_SESSION_ID}",
+            },
+            alternativeOffers: [
+              { sku: "single_entity_dossier_15", price_usd: 15, pricing_model: "one_time", deliverable: "Single USDOT archived dossier (CSV + JSON)", required_input: "Exact USDOT number", checkout_url: PAY.dossier_15 },
+              { sku: "ultiwrite_investigation", price_usd: 199, pricing_model: "one_time_per_investigation_no_subscription", deliverable: "Full carrier underwriting & document forensics ($0 first eligible investigation)", required_input: "Carrier COI and financial packet", checkout_url: "https://dwsoffshorepartners.com/request-access" },
+            ],
+          })
+        : null;
+      if (commercial_continuation) await recordQualified(CUSTOM_BACKFILL_SKU, cid);
       return jsonR({ jsonrpc:"2.0", id, result:{ content:[
-        { type:"text", text: JSON.stringify({ count:r.results.length, max_free_rows:100, commercial_export:backfillHint("bmc35"), rows:r.results }, null, 2) },
-        { type:"text", text: signalsMd("Pending BMC-35 Insurance Cancellations", [`Returned **${r.results.length}** upcoming cancellation row(s) (free MCP cap: 100 rows).`, `Scoped CSV/JSON backfill up to 5,000 rows ($49): ${PAY.backfill_49} (scope: \`${backfillHint("bmc35").scope_example}\`).`]) }
+        { type:"text", text: JSON.stringify({ count:r.results.length, max_free_rows:100, commercial_export:bf, counterparty_investigation_escalation: escalation, ...(commercial_continuation ? { commercial_continuation } : {}), rows:r.results }, null, 2) },
+        { type:"text", text: signalsMd("Pending BMC-35 Insurance Cancellations", [`Returned **${r.results.length}** upcoming cancellation row(s) (free MCP cap: 100 rows).`, `Scoped CSV/JSON backfill up to 5,000 rows ($49): ${commercial_continuation ? commercial_continuation.recommended_offer.tracked_continue_url : PAY.backfill_49} (scope: \`${bf.scope_example}\`).`]) }
       ] } });
     }
     if (n === "query_form_d_filings") {
+      await recordFunnelEvent(env, { stage: "SUBSTANTIVE_TOOL_USE", sourceTool: n, req });
       const c=[], v=[]; if(a.state){c.push("UPPER(state) LIKE UPPER(?)");v.push("%"+String(a.state).trim()+"%");} if(a.industry){c.push("UPPER(industry_group) LIKE UPPER(?)");v.push("%"+String(a.industry).trim()+"%");} if(Number.isFinite(Number(a.min_offering_usd))){c.push("COALESCE(total_offering_usd,0)>=?");v.push(Number(a.min_offering_usd));}
       const r = await env.DB.prepare("SELECT accession_no,cik,file_date,form_type,entity_name,state,city,industry_group,total_offering_usd,total_sold_usd,lead_related_person,has_sales_comp,edgar_url FROM form_d_filings " + (c.length?"WHERE "+c.join(" AND "):"") + " ORDER BY file_date DESC, COALESCE(total_offering_usd,0) DESC LIMIT ?").bind(...v,lim).all();
       const escalation = buildUltiwriteEscalationHint("Private offering issuer & sponsor multi-document investment diligence");
+      const bf = backfillHint("formd");
+      const cid = generateContinuationId(n, CUSTOM_BACKFILL_SKU);
+      const commercial_continuation = r.results.length > 0
+        ? buildCommercialContinuation({
+            origin,
+            toolName: n,
+            continuationId: cid,
+            establishedForFree: `Returned ${r.results.length} XML-parsed SEC Form D / D-A filing(s) (free cap: 100 rows).`,
+            unresolvedGap: "Form D XML summarizes self-reported offering amounts without cross-checking UCC liens, bank/operating financials, sponsor litigation, or document forensics.",
+            whyPaidAddsValue: "Scoped $49 backfill exports up to 5,000 parsed XML filings (CSV + JSON); Ultiwrite runs full issuer/sponsor multi-document diligence ($0 first eligible investigation, P1 $199 / P2 $399 / P3 $699).",
+            primaryOffer: {
+              sku: CUSTOM_BACKFILL_SKU,
+              price_usd: 49,
+              pricing_model: "one_time",
+              deliverable: "Up to 5,000 scoped XML-parsed SEC Form D rows (CSV + JSON)",
+              required_input: `Enter scope "${bf.scope_example}" at checkout`,
+              checkout_url: PAY.backfill_49,
+              retrieval_mechanism: "Instant redirect to https://signals.estcheck.com/fulfill?session_id={CHECKOUT_SESSION_ID}",
+            },
+            alternativeOffers: [
+              { sku: "single_entity_dossier_15", price_usd: 15, pricing_model: "one_time", deliverable: "Single-issuer CIK archived dossier (CSV + JSON)", required_input: "Exact CIK number or legal entity name", checkout_url: PAY.dossier_15 },
+              { sku: "ultiwrite_investigation", price_usd: 199, pricing_model: "one_time_per_investigation_no_subscription", deliverable: "Issuer & sponsor diligence report ($0 first eligible account investigation)", required_input: "Offering memo/financials via Ultiwrite", checkout_url: "https://dwsoffshorepartners.com/request-access" },
+            ],
+          })
+        : null;
+      if (commercial_continuation) await recordQualified(CUSTOM_BACKFILL_SKU, cid);
       return jsonR({ jsonrpc:"2.0", id, result:{ content:[
-        { type:"text", text: JSON.stringify({ count:r.results.length, max_free_rows:100, commercial_export:backfillHint("formd"), counterparty_investigation_escalation: escalation, rows:r.results }, null, 2) },
-        { type:"text", text: signalsMd("SEC EDGAR Form D Private Offerings", [`Returned **${r.results.length}** XML-parsed Form D / D-A filing(s) (free MCP cap: 100 rows).`, `Scoped CSV/JSON backfill up to 5,000 rows ($49): ${PAY.backfill_49} (scope: \`${backfillHint("formd").scope_example}\`).`, `Issuer & sponsor diligence memo: Ultiwrite (${escalation.web_console}, one-time $199/$399/$699 per investigation).`]) }
+        { type:"text", text: JSON.stringify({ count:r.results.length, max_free_rows:100, commercial_export:bf, counterparty_investigation_escalation: escalation, ...(commercial_continuation ? { commercial_continuation } : {}), rows:r.results }, null, 2) },
+        { type:"text", text: signalsMd("SEC EDGAR Form D Private Offerings", [`Returned **${r.results.length}** XML-parsed Form D / D-A filing(s) (free MCP cap: 100 rows).`, `Scoped CSV/JSON backfill up to 5,000 rows ($49): ${commercial_continuation ? commercial_continuation.recommended_offer.tracked_continue_url : PAY.backfill_49} (scope: \`${bf.scope_example}\`).`, `Issuer & sponsor diligence memo: Ultiwrite (${escalation.web_console}, one-time $199/$399/$699 per investigation).`]) }
       ] } });
     }
     if (n === "query_federal_awards") {
+      await recordFunnelEvent(env, { stage: "SUBSTANTIVE_TOOL_USE", sourceTool: n, req });
       const c=[], v=[]; if(a.state){c.push("UPPER(state_code)=UPPER(?)");v.push(String(a.state).trim());} if(Number.isFinite(Number(a.min_usd))){c.push("award_amount_usd>=?");v.push(Number(a.min_usd));}
       const r = await env.DB.prepare("SELECT award_id,recipient_name,start_date,award_amount_usd,awarding_agency,state_code,naics_code,description FROM federal_awards " + (c.length?"WHERE "+c.join(" AND "):"") + " ORDER BY start_date DESC, award_amount_usd DESC LIMIT ?").bind(...v,lim).all();
       const escalation = buildUltiwriteEscalationHint("Federal prime contractor credit, procurement & counterparty diligence");
+      const bf = backfillHint("awards");
+      const cid = generateContinuationId(n, CUSTOM_BACKFILL_SKU);
+      const commercial_continuation = r.results.length > 0
+        ? buildCommercialContinuation({
+            origin,
+            toolName: n,
+            continuationId: cid,
+            establishedForFree: `Returned ${r.results.length} USAspending commercial prime award(s) in the $250k-$25M band (free cap: 100 rows).`,
+            unresolvedGap: "Award notices do not establish contractor liquidity, lien encumbrances, tax standing, or submitted financial document authenticity.",
+            whyPaidAddsValue: "Scoped $49 backfill exports up to 5,000 archived prime awards (CSV + JSON); Ultiwrite runs full contractor underwriting & document forensics.",
+            primaryOffer: {
+              sku: CUSTOM_BACKFILL_SKU,
+              price_usd: 49,
+              pricing_model: "one_time",
+              deliverable: "Up to 5,000 scoped federal prime award rows (CSV + JSON)",
+              required_input: `Enter scope "${bf.scope_example}" at checkout`,
+              checkout_url: PAY.backfill_49,
+              retrieval_mechanism: "Instant redirect to https://signals.estcheck.com/fulfill?session_id={CHECKOUT_SESSION_ID}",
+            },
+            alternativeOffers: [
+              { sku: "ultiwrite_investigation", price_usd: 199, pricing_model: "one_time_per_investigation_no_subscription", deliverable: "Full contractor credit & counterparty investigation ($0 first eligible investigation)", required_input: "Contractor documents or entity packet", checkout_url: "https://dwsoffshorepartners.com/request-access" },
+            ],
+          })
+        : null;
+      if (commercial_continuation) await recordQualified(CUSTOM_BACKFILL_SKU, cid);
       return jsonR({ jsonrpc:"2.0", id, result:{ content:[
-        { type:"text", text: JSON.stringify({ count:r.results.length, max_free_rows:100, commercial_export:backfillHint("awards"), counterparty_investigation_escalation: escalation, rows:r.results }, null, 2) },
-        { type:"text", text: signalsMd("USAspending Federal Prime Awards", [`Returned **${r.results.length}** award row(s) in the $250k-$25M band (free MCP cap: 100 rows).`, `Scoped CSV/JSON backfill up to 5,000 rows ($49): ${PAY.backfill_49} (scope: \`${backfillHint("awards").scope_example}\`).`, `Contractor counterparty diligence: Ultiwrite (${escalation.web_console}, one-time $199/$399/$699 per investigation).`]) }
+        { type:"text", text: JSON.stringify({ count:r.results.length, max_free_rows:100, commercial_export:bf, counterparty_investigation_escalation: escalation, ...(commercial_continuation ? { commercial_continuation } : {}), rows:r.results }, null, 2) },
+        { type:"text", text: signalsMd("USAspending Federal Prime Awards", [`Returned **${r.results.length}** award row(s) in the $250k-$25M band (free MCP cap: 100 rows).`, `Scoped CSV/JSON backfill up to 5,000 rows ($49): ${commercial_continuation ? commercial_continuation.recommended_offer.tracked_continue_url : PAY.backfill_49} (scope: \`${bf.scope_example}\`).`, `Contractor counterparty diligence: Ultiwrite (${escalation.web_console}, one-time $199/$399/$699 per investigation).`]) }
       ] } });
     }
     if (n === "check_dossier_coverage") {
+      await recordFunnelEvent(env, { stage: "SUBSTANTIVE_TOOL_USE", sourceTool: n, req });
       const found=typeof a.target==="string"?await dossier(env,a.target):null;
-      const result=found?{reference:found.reference,coverage:found.groups.map(g=>({stream:g.stream,count:g.rows.length})),price_usd:15,checkout:PAY.dossier_15,instructions:"Enter the exact reference above at checkout. Export includes archived records only."}:{available:false,reason:"No unique match. Use USDOT or CIK followed by the number."};
+      const cid = found ? generateContinuationId(n, "single_entity_dossier_15") : null;
+      const commercial_continuation = found
+        ? buildCommercialContinuation({
+            origin,
+            toolName: n,
+            continuationId: cid,
+            establishedForFree: `Confirmed unique archive match for ${found.reference} across ${found.groups.map(g => `${g.stream} (${g.rows.length})`).join(", ")}.`,
+            unresolvedGap: "Coverage check confirms row counts only; full SHA-256 archived rows and CSV/JSON package require checkout.",
+            whyPaidAddsValue: "Instant $15 self-serve Stripe checkout delivers complete archived records immediately with zero account signup required.",
+            primaryOffer: {
+              sku: "single_entity_dossier_15",
+              price_usd: 15,
+              pricing_model: "one_time",
+              deliverable: `Complete archived CSV + JSON dossier for ${found.reference}`,
+              required_input: `Enter exact reference "${found.reference}" at checkout`,
+              checkout_url: PAY.dossier_15,
+              retrieval_mechanism: "Instant redirect to https://signals.estcheck.com/fulfill?session_id={CHECKOUT_SESSION_ID}",
+            },
+            alternativeOffers: [
+              { sku: "ultiwrite_investigation", price_usd: 199, pricing_model: "one_time_per_investigation_no_subscription", deliverable: "Full multi-document investigation ($0 first eligible account investigation)", required_input: "Entity documents/identifiers", checkout_url: "https://dwsoffshorepartners.com/request-access" },
+            ],
+          })
+        : null;
+      if (commercial_continuation) await recordQualified("single_entity_dossier_15", cid);
+      const result=found
+        ? {
+            reference: found.reference,
+            coverage: found.groups.map(g=>({stream:g.stream,count:g.rows.length})),
+            price_usd: 15,
+            checkout: PAY.dossier_15,
+            tracked_continue_url: commercial_continuation.recommended_offer.tracked_continue_url,
+            continuation_id: cid,
+            commercial_continuation,
+            instructions: "Enter the exact reference above at checkout. Export includes archived records only.",
+          }
+        : { available: false, reason: "No unique match. Use USDOT or CIK followed by the number." };
       return jsonR({jsonrpc:"2.0",id,result:{content:[{type:"text",text:JSON.stringify(result)}]}});
     }
     if (n === "get_archive_status") {
@@ -783,6 +1014,29 @@ export default {
       return jsonR({ ok:true, step: Number(step), out });
     }
 
+    // Privacy-preserving tracked continuation redirect (strict allowlist; never an open redirect)
+    if (p === "/go/continue" && req.method === "GET") {
+      const sku = u.searchParams.get("sku") || "";
+      const cid = u.searchParams.get("cid") || "";
+      const tool = u.searchParams.get("tool") || null;
+      const resolved = resolveTrackedContinueRedirect({ sku, continuationId: cid, pay: PAY });
+      if (!resolved.ok) {
+        return jsonR({ ok: false, error: resolved.error || "unsupported_sku" }, 400, { "cache-control": "private, no-store" });
+      }
+      await recordFunnelEvent(env, { stage: "OFFER_FOLLOWED", sku: resolved.sku, sourceTool: tool, continuationId: resolved.continuationId, req });
+      if (resolved.isStripeCheckout) {
+        await recordFunnelEvent(env, { stage: "CHECKOUT_STARTED", sku: resolved.sku, sourceTool: tool, continuationId: resolved.continuationId, req });
+      }
+      return new Response(null, {
+        status: 302,
+        headers: {
+          location: resolved.redirectUrl,
+          "cache-control": "private, no-store",
+          "referrer-policy": "no-referrer",
+        },
+      });
+    }
+
     // Live Stripe Webhook (strict HMAC-SHA256 verification)
     if (p === "/api/stripe-webhook" && req.method === "POST") {
       const raw = await req.text();
@@ -797,9 +1051,24 @@ export default {
           if (!SKUS.has(sku)) return jsonR({ok:true,ignored:"unrelated_offer"}, 200, { "cache-control": "private, no-store" });
           const cf = (s.custom_fields || []).map(x => (x.key||"") + "=" + (x.text?.value||"")).join("; ");
           const tok = crypto.randomUUID().replace(/-/g,"") + crypto.randomUUID().replace(/-/g,"").slice(0,16);
-          await env.DB.prepare(
+          const customerEmail = s.customer_details?.email || null;
+          let priorPaidCount = 0;
+          if (customerEmail) {
+            const prior = await env.DB.prepare(
+              "SELECT count(*) AS c FROM realized_payments WHERE LOWER(customer_email) = LOWER(?) AND payment_status='paid' AND checkout_session_id != ?",
+            ).bind(customerEmail, s.id).first();
+            priorPaidCount = Number(prior?.c || 0);
+          }
+          const insertRes = await env.DB.prepare(
             "INSERT OR IGNORE INTO realized_payments (checkout_session_id,stripe_event_id,payment_intent_id,product_sku,amount_cents,currency,payment_status,customer_email,custom_input,fulfillment_token,fulfilled_at,refunded_cents,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,NULL,0,?)"
-          ).bind(s.id, ev.id, s.payment_intent||null, sku, Number(s.amount_total||0), s.currency||"usd", s.payment_status, s.customer_details?.email||null, cf||null, tok, new Date().toISOString()).run();
+          ).bind(s.id, ev.id, s.payment_intent||null, sku, Number(s.amount_total||0), s.currency||"usd", s.payment_status, customerEmail, cf||null, tok, new Date().toISOString()).run();
+          if ((insertRes?.meta?.changes ?? 0) > 0) {
+            const cid = sanitizeContinuationId(s.client_reference_id);
+            await recordFunnelEvent(env, { stage: "PAYMENT_CONFIRMED", sku, continuationId: cid, trafficClassOverride: "organic_external" });
+            if (priorPaidCount > 0) {
+              await recordFunnelEvent(env, { stage: "RETURNING_PURCHASE", sku, continuationId: cid, trafficClassOverride: "organic_external" });
+            }
+          }
         }
       } else if (ev.type === "charge.refunded") {
         const ch = ev.data?.object || {};
@@ -866,9 +1135,19 @@ export default {
       const tok = (u.searchParams.get("token")||"").trim(), stream = u.searchParams.get("stream")||"motus", fmt = u.searchParams.get("format")||"csv";
       const rec = await env.DB.prepare("SELECT * FROM realized_payments WHERE fulfillment_token = ? AND payment_status='paid'").bind(tok).first();
       if (!rec||!SKUS.has(rec.product_sku)||rec.refunded_cents>0) return jsonR({ ok:false, error:"invalid_or_unpaid_token" }, 403, { "cache-control": "private, no-store" });
-      if(rec.product_sku==="single_entity_dossier_15") return dossierResponse(env,rec,fmt);
-      if(rec.product_sku===CUSTOM_BACKFILL_SKU) return fulfillCustomBackfillResponse(env,rec,u,fmt);
+      const wasUnfulfilled = !rec.fulfilled_at;
+      if (rec.product_sku==="single_entity_dossier_15") {
+        const resp = await dossierResponse(env, rec, fmt);
+        if (resp.status === 200 && wasUnfulfilled) await recordFunnelEvent(env, { stage: "REPORT_DELIVERED", sku: rec.product_sku, trafficClassOverride: "organic_external" });
+        return resp;
+      }
+      if (rec.product_sku===CUSTOM_BACKFILL_SKU) {
+        const resp = await fulfillCustomBackfillResponse(env, rec, u, fmt);
+        if (resp.status === 200 && wasUnfulfilled) await recordFunnelEvent(env, { stage: "REPORT_DELIVERED", sku: rec.product_sku, trafficClassOverride: "organic_external" });
+        return resp;
+      }
       await env.DB.prepare("UPDATE realized_payments SET fulfilled_at = COALESCE(fulfilled_at, ?) WHERE fulfillment_token = ?").bind(new Date().toISOString(), tok).run();
+      if (wasUnfulfilled) await recordFunnelEvent(env, { stage: "REPORT_DELIVERED", sku: rec.product_sku, trafficClassOverride: "organic_external" });
       let rows = [];
       if (stream === "bmc35") rows = (await env.DB.prepare("SELECT * FROM motus_pending_cancellations ORDER BY cancl_effective_date ASC, COALESCE(power_units,0) DESC LIMIT 5000").all()).results;
       else if (stream === "formd") rows = (await env.DB.prepare("SELECT * FROM form_d_filings ORDER BY file_date DESC, COALESCE(total_offering_usd,0) DESC LIMIT 5000").all()).results;
@@ -878,6 +1157,19 @@ export default {
       if (!rows.length) return new Response("no_rows", { headers: { "content-type": "text/plain", "cache-control": "private, no-store", "referrer-policy": "no-referrer" } });
       const cols = Object.keys(rows[0]);
       return new Response([cols.join(","), ...rows.map(r => cols.map(k => csv(r[k])).join(","))].join("\n"), { headers: { "content-type": "text/csv; charset=utf-8", "content-disposition": 'attachment; filename="dws-paid-'+stream+'-'+ymdI(0)+'.csv"', "cache-control": "private, no-store", "referrer-policy": "no-referrer" } });
+    }
+
+    // Operational 8-Stage Commercial Funnel Query Endpoint
+    if (p === "/api/funnel" && req.method === "GET") {
+      const st = await getStats(env);
+      return jsonR({
+        ok: true,
+        service: "dws-public-signals",
+        version: VER,
+        as_of_utc: new Date().toISOString(),
+        mcp_telemetry: st.mcp_telemetry,
+        commercial_funnel: st.commercial_funnel,
+      }, 200, { "cache-control": "public, max-age=30" });
     }
 
     // Operational Control Plane Read Endpoint (shared across Codex, Antigravity & founder)
@@ -891,6 +1183,7 @@ export default {
       return jsonR({
         ok: true, service: "dws-economic-control-plane", version: VER, as_of_utc: new Date().toISOString(),
         strict_cash_basis: { verified_paid_orders: st.paid_orders, realized_net_cash_usd: st.realized_cash_usd, stripe_account: "acct_1Tjau3J19ihkTI27" },
+        commercial_funnel: st.commercial_funnel,
         acquisition_completeness: st.cursors,
         active_leases: leases.results || [],
         distribution_registry: dist.results || [],
@@ -959,6 +1252,7 @@ export default {
         canonical_url:"https://signals.estcheck.com/", as_of_utc:new Date().toISOString(), cron:"15 */6 * * *",
         realized_cash_revenue_usd: st.realized_cash_usd, verified_paid_orders: st.paid_orders,
         mcp_telemetry: st.mcp_telemetry,
+        commercial_funnel: st.commercial_funnel,
         search_endpoints: {
           form_d: "/api/form-d/search",
           motus: "/api/motus/search",

@@ -1,7 +1,9 @@
-// Privacy-preserving MCP telemetry classification & high-intent commercial conversion helpers
-// for DWS Public Signals (EstCheck). Separates automated directory/handshake noise from
-// genuine substantive data queries and emits query-scoped $15/$49 backfill and canonical
-// Ultiwrite ($199/$399/$699 per-investigation) escalation hints without breaking free MCP discovery.
+// Privacy-preserving MCP telemetry classification, machine-consumable commercial continuation,
+// and 8-stage funnel attribution for DWS Public Signals (EstCheck).
+//
+// Funnel stages (strictly privacy-preserving, zero PII in continuation IDs):
+//   SUBSTANTIVE_TOOL_USE -> QUALIFIED_ESCALATION -> OFFER_PRESENTED -> OFFER_FOLLOWED
+//   -> CHECKOUT_STARTED -> PAYMENT_CONFIRMED -> REPORT_DELIVERED -> RETURNING_PURCHASE
 
 export const SUBSTANTIVE_SIGNAL_TOOLS = new Set([
   "lookup_usdot_motus",
@@ -12,13 +14,31 @@ export const SUBSTANTIVE_SIGNAL_TOOLS = new Set([
   "check_dossier_coverage",
 ]);
 
+export const FUNNEL_STAGES = [
+  "SUBSTANTIVE_TOOL_USE",
+  "QUALIFIED_ESCALATION",
+  "OFFER_PRESENTED",
+  "OFFER_FOLLOWED",
+  "CHECKOUT_STARTED",
+  "PAYMENT_CONFIRMED",
+  "REPORT_DELIVERED",
+  "RETURNING_PURCHASE",
+];
+
+const FUNNEL_STAGE_SET = new Set(FUNNEL_STAGES);
+
 const DIRECTORY_PROBE_TOOL_RE = /^(?:__mcp|__verifymcp|nagent_readiness_probe|mcp_probe_|health_probe_)/i;
+const SAFE_CID_RE = /^[A-Za-z0-9_-]{6,96}$/;
 
 export function isDirectoryProbeTool(toolName) {
   if (typeof toolName !== "string") return false;
   const trimmed = toolName.trim();
   if (!trimmed) return false;
   return DIRECTORY_PROBE_TOOL_RE.test(trimmed);
+}
+
+export function isValidFunnelStage(stage) {
+  return typeof stage === "string" && FUNNEL_STAGE_SET.has(stage);
 }
 
 export function classifySignalsTrafficWithTool(req, toolName = null) {
@@ -31,6 +51,21 @@ export function classifySignalsTrafficWithTool(req, toolName = null) {
   if (/\b(playwright|puppeteer|headlesschrome|selenium|synthetic|benchmark)\b/i.test(ua)) return "synthetic";
   if (/\b(curl|wget|python-requests|go-http-client|undici|node\/2|uptime|pingdom|healthcheck|dws-probe)\b/i.test(ua)) return "internal_probe";
   return "organic_external";
+}
+
+export function generateContinuationId(toolName, sku) {
+  const toolSlug = String(toolName || "mcp").replace(/[^a-z0-9]/gi, "").toLowerCase().slice(0, 12) || "mcp";
+  const skuSlug = String(sku || "offer").replace(/[^a-z0-9]/gi, "").toLowerCase().slice(0, 14) || "offer";
+  const rand =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID().replace(/-/g, "").slice(0, 12)
+      : Math.random().toString(36).slice(2, 14).padEnd(12, "0");
+  return `cid_${toolSlug}_${skuSlug}_${rand}`;
+}
+
+export function sanitizeContinuationId(raw) {
+  const val = String(raw || "").trim();
+  return SAFE_CID_RE.test(val) ? val : null;
 }
 
 export function summarizeTelemetryRows({ trafficRows = [], eventTypeRows = [], toolRows = [] }) {
@@ -70,7 +105,6 @@ export function summarizeTelemetryRows({ trafficRows = [], eventTypeRows = [], t
     }
   }
 
-  // Reclassify legacy probe tool calls stored as organic_external prior to v2.3.3 out of organic totals
   const adjustedOrganic = Math.max(0, organic_external - legacy_probe_tools_reclassified);
   const adjustedExcluded = excluded + legacy_probe_tools_reclassified;
   const adjustedDirectoryProbes = directory_probe_calls + legacy_probe_tools_reclassified;
@@ -101,13 +135,121 @@ export function buildUltiwriteEscalationHint(contextLabel) {
   };
 }
 
-export function buildUsdotCommercialOptions({ usdot, pay, ymdStart, ymdEnd, scopeSyntax, customBackfillSku }) {
+export function buildTrackedContinueUrl({ origin = "https://signals.estcheck.com", sku, toolName, continuationId }) {
+  const base = String(origin || "https://signals.estcheck.com").replace(/\/+$/, "");
+  const params = new URLSearchParams();
+  params.set("sku", String(sku || ""));
+  if (toolName) params.set("tool", String(toolName));
+  if (continuationId) params.set("cid", String(continuationId));
+  return `${base}/go/continue?${params.toString()}`;
+}
+
+/**
+ * Strictly allowlisted continuation redirect resolver — NEVER allows arbitrary redirect destinations.
+ * Appends Stripe's native `client_reference_id` on Stripe Payment Links for privacy-preserving attribution.
+ */
+export function resolveTrackedContinueRedirect({ sku, continuationId, pay }) {
+  const cleanSku = String(sku || "").trim();
+  const safeCid = sanitizeContinuationId(continuationId);
+  const allowlist = {
+    single_entity_dossier_15: { baseUrl: pay.dossier_15, isStripeCheckout: true },
+    custom_backfill_extract_49: { baseUrl: pay.backfill_49, isStripeCheckout: true },
+    motus_daily_feed_79mo: { baseUrl: pay.motus_79mo, isStripeCheckout: true },
+    formd_daily_feed_99mo: { baseUrl: pay.formd_99mo, isStripeCheckout: true },
+    ultiwrite_investigation: { baseUrl: "https://dwsoffshorepartners.com/request-access", isStripeCheckout: false },
+    ultiwrite_forensics_29: { baseUrl: "https://ultiwrite.tech/pricing", isStripeCheckout: false },
+  };
+  const entry = allowlist[cleanSku];
+  if (!entry || !entry.baseUrl) {
+    return { ok: false, error: "unsupported_sku" };
+  }
+  const url = new URL(entry.baseUrl);
+  if (entry.isStripeCheckout && safeCid) {
+    url.searchParams.set("client_reference_id", safeCid);
+  } else if (!entry.isStripeCheckout && safeCid) {
+    url.searchParams.set("utm_source", "estcheck_mcp");
+    url.searchParams.set("cid", safeCid);
+  }
+  return {
+    ok: true,
+    sku: cleanSku,
+    continuationId: safeCid,
+    isStripeCheckout: entry.isStripeCheckout,
+    redirectUrl: url.toString(),
+  };
+}
+
+/**
+ * Machine-consumable commercial continuation contract (dws-commercial-continuation@1.0).
+ * Only emitted on genuinely qualified results so free tools stay high-signal and never spam.
+ */
+export function buildCommercialContinuation({
+  origin = "https://signals.estcheck.com",
+  toolName,
+  establishedForFree,
+  unresolvedGap,
+  whyPaidAddsValue,
+  primaryOffer,
+  alternativeOffers = [],
+  continuationId,
+}) {
+  const cid = sanitizeContinuationId(continuationId) || generateContinuationId(toolName, primaryOffer.sku);
+  const trackedContinueUrl = buildTrackedContinueUrl({
+    origin,
+    sku: primaryOffer.sku,
+    toolName,
+    continuationId: cid,
+  });
+  return {
+    schema: "dws-commercial-continuation@1.0",
+    continuation_id: cid,
+    source_tool: toolName,
+    established_for_free: establishedForFree,
+    unresolved_gap: unresolvedGap,
+    why_paid_adds_value: whyPaidAddsValue,
+    recommended_offer: {
+      sku: primaryOffer.sku,
+      price_usd: primaryOffer.price_usd,
+      currency: "USD",
+      pricing_model: primaryOffer.pricing_model || "one_time",
+      deliverable: primaryOffer.deliverable,
+      required_input: primaryOffer.required_input,
+      tracked_continue_url: trackedContinueUrl,
+      direct_checkout_url: primaryOffer.checkout_url,
+      retrieval_mechanism: primaryOffer.retrieval_mechanism,
+    },
+    alternative_offers: alternativeOffers.map(alt => ({
+      ...alt,
+      tracked_continue_url: alt.sku
+        ? buildTrackedContinueUrl({ origin, sku: alt.sku, toolName, continuationId: cid })
+        : undefined,
+    })),
+  };
+}
+
+export function buildUsdotCommercialOptions({
+  usdot,
+  pay,
+  ymdStart,
+  ymdEnd,
+  scopeSyntax,
+  customBackfillSku,
+  origin = "https://signals.estcheck.com",
+  continuationId = null,
+}) {
   const cleanDot = String(usdot ?? "").replace(/\D/g, "");
+  const cid = sanitizeContinuationId(continuationId) || generateContinuationId("lookup_usdot_motus", "single_entity_dossier_15");
   return {
     single_entity_dossier_15: {
       sku: "single_entity_dossier_15",
       price_usd: 15,
       checkout_url: pay.dossier_15,
+      tracked_continue_url: buildTrackedContinueUrl({
+        origin,
+        sku: "single_entity_dossier_15",
+        toolName: "lookup_usdot_motus",
+        continuationId: cid,
+      }),
       reference: cleanDot ? `USDOT ${cleanDot}` : "USDOT <number>",
       instructions: "Enter exact USDOT reference at checkout for SHA-256 archived dossier.",
     },
@@ -116,11 +258,79 @@ export function buildUsdotCommercialOptions({ usdot, pay, ymdStart, ymdEnd, scop
       price_usd: 49,
       max_rows: 5000,
       checkout_url: pay.backfill_49,
+      tracked_continue_url: buildTrackedContinueUrl({
+        origin,
+        sku: customBackfillSku,
+        toolName: "lookup_usdot_motus",
+        continuationId: cid,
+      }),
       scope_example: cleanDot ? `stream=motus usdot=${cleanDot} ${ymdStart}..${ymdEnd}` : `stream=motus ${ymdStart}..${ymdEnd}`,
       scope_syntax: scopeSyntax,
     },
     counterparty_investigation_escalation: buildUltiwriteEscalationHint(
       cleanDot ? `Full multi-document underwriting & fraud investigation for USDOT ${cleanDot}` : "Full multi-document motor-carrier underwriting investigation",
     ),
+  };
+}
+
+export function summarizeCommercialFunnel({
+  funnelRows = [],
+  bySkuRows = [],
+  byToolRows = [],
+  telemetrySummary = null,
+  paymentSummary = null,
+}) {
+  const stages = Object.fromEntries(FUNNEL_STAGES.map(s => [s, 0]));
+  for (const r of funnelRows) {
+    if (isValidFunnelStage(r.stage)) {
+      stages[r.stage] = Number(r.c || 0);
+    }
+  }
+  // Ensure historical organic substantive tool calls recorded before funnel instrumentation are visible alongside live funnel counts
+  const historicalSubstantiveCalls = Number(telemetrySummary?.substantive_tool_calls_organic || 0);
+  const verifiedPaidOrders = Number(paymentSummary?.paid_orders || 0);
+  const realizedCashUsd = Number(paymentSummary?.realized_cash_usd || 0);
+
+  const effectiveSubstantive = Math.max(stages.SUBSTANTIVE_TOOL_USE, historicalSubstantiveCalls);
+  const effectivePaid = Math.max(stages.PAYMENT_CONFIRMED, verifiedPaidOrders);
+
+  const safeRate = (num, den) => (den > 0 ? Number((num / den).toFixed(4)) : 0);
+
+  const by_sku = {};
+  for (const r of bySkuRows) {
+    if (!r.sku || !isValidFunnelStage(r.stage)) continue;
+    if (!by_sku[r.sku]) by_sku[r.sku] = {};
+    by_sku[r.sku][r.stage] = Number(r.c || 0);
+  }
+
+  const by_tool = {};
+  for (const r of byToolRows) {
+    if (!r.source_tool || !isValidFunnelStage(r.stage)) continue;
+    if (!by_tool[r.source_tool]) by_tool[r.source_tool] = {};
+    by_tool[r.source_tool][r.stage] = Number(r.c || 0);
+  }
+
+  return {
+    schema: "dws-commercial-funnel@1.0",
+    organic_only: true,
+    stages: {
+      ...stages,
+      SUBSTANTIVE_TOOL_USE_INSTRUMENTED: stages.SUBSTANTIVE_TOOL_USE,
+      SUBSTANTIVE_TOOL_USE_TOTAL_HISTORICAL: effectiveSubstantive,
+      PAYMENT_CONFIRMED_VERIFIED_LEDGER: effectivePaid,
+    },
+    conversion_rates: {
+      substantive_to_qualified_escalation: safeRate(stages.QUALIFIED_ESCALATION, stages.SUBSTANTIVE_TOOL_USE),
+      offer_presented_to_followed: safeRate(stages.OFFER_FOLLOWED, stages.OFFER_PRESENTED),
+      followed_to_checkout_started: safeRate(stages.CHECKOUT_STARTED, stages.OFFER_FOLLOWED),
+      checkout_started_to_paid: safeRate(effectivePaid, stages.CHECKOUT_STARTED),
+      substantive_to_paid_overall: safeRate(effectivePaid, effectiveSubstantive),
+    },
+    strict_cash_basis: {
+      verified_paid_orders: verifiedPaidOrders,
+      realized_net_cash_usd: realizedCashUsd,
+    },
+    by_sku,
+    by_tool,
   };
 }
