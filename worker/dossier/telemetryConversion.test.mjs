@@ -9,6 +9,7 @@ import {
   buildUltiwriteEscalationHint,
   buildUsdotCommercialOptions,
   classifySignalsTrafficWithTool,
+  classifyToolCallSessions,
   isDirectoryProbeTool,
   resolveTrackedContinueRedirect,
   summarizeCommercialFunnel,
@@ -140,6 +141,8 @@ test("buildUsdotCommercialOptions and Ultiwrite escalation preserve authorized o
 
   const esc = buildUltiwriteEscalationHint("Form D issuer due diligence");
   assert.equal(esc.mcp_endpoint, "https://mcp.dwsoffshorepartners.com/mcp");
+  assert.equal(esc.new_account_complimentary_investigations, 0);
+  assert.equal("first_account_investigation_usd" in esc, false);
 });
 
 test("resolveTrackedContinueRedirect strictly allowlists SKUs, blocks open redirects, and appends client_reference_id", () => {
@@ -185,7 +188,7 @@ test("resolveTrackedContinueRedirect strictly allowlists SKUs, blocks open redir
   assert.ok(cont.recommended_offer.tracked_continue_url.includes("cid="));
 });
 
-test("end-to-end 8-stage MCP commercial funnel: tool call -> /go/continue -> Stripe webhook (initial + returning) -> /fulfill/download -> /api/funnel", async () => {
+test("end-to-end commercial funnel: redirect honesty, webhook idempotency, repeat purchases, expiration, refund revocation & PR #16 attribution", async () => {
   const env = createFunnelEnv();
   const browserUa = { "user-agent": "Mozilla/5.0 ClaudeDesktop/1.0" };
 
@@ -209,7 +212,7 @@ test("end-to-end 8-stage MCP commercial funnel: tool call -> /go/continue -> Str
   const cid = payload.continuation_id;
   assert.ok(cid.startsWith("cid_"));
 
-  // 2. Client/agent follows tracked continuation URL -> records OFFER_FOLLOWED + CHECKOUT_STARTED -> 302 to Stripe with client_reference_id
+  // 2. Following /go/continue records OFFER_FOLLOWED + CHECKOUT_REDIRECTED, NEVER CHECKOUT_STARTED
   const contRes = await worker.fetch(
     new Request(payload.tracked_continue_url, { method: "GET", headers: browserUa }),
     env,
@@ -219,6 +222,14 @@ test("end-to-end 8-stage MCP commercial funnel: tool call -> /go/continue -> Str
   assert.ok(loc.startsWith("https://buy.stripe.com/"));
   assert.ok(loc.includes(`client_reference_id=${cid}`));
 
+  // Repeat click does not inflate unique tracked journeys or fabricate CHECKOUT_STARTED
+  await worker.fetch(new Request(payload.tracked_continue_url, { method: "GET", headers: browserUa }), env);
+  const preWebhookFunnel = await (await worker.fetch(new Request("https://signals.estcheck.com/api/funnel"), env)).json();
+  assert.equal(preWebhookFunnel.commercial_funnel.stages.CHECKOUT_REDIRECTED, 2);
+  assert.equal(preWebhookFunnel.commercial_funnel.stages.CHECKOUT_STARTED, 0);
+  assert.equal(preWebhookFunnel.commercial_funnel.tracked_checkout_journeys.redirects, 1);
+  assert.equal(preWebhookFunnel.commercial_funnel.tracked_checkout_journeys.starts, 0);
+
   // Open-redirect guard rejects invalid SKU with 400
   const badCont = await worker.fetch(
     new Request("https://signals.estcheck.com/go/continue?sku=https://attacker.test", { method: "GET", headers: browserUa }),
@@ -226,26 +237,8 @@ test("end-to-end 8-stage MCP commercial funnel: tool call -> /go/continue -> Str
   );
   assert.equal(badCont.status, 400);
 
-  // 3. Verified Stripe checkout.session.completed webhook records PAYMENT_CONFIRMED
-  const sendPaidWebhook = async (sessionId, email) => {
-    const raw = JSON.stringify({
-      id: `evt_${sessionId}`,
-      livemode: true,
-      type: "checkout.session.completed",
-      data: {
-        object: {
-          id: sessionId,
-          payment_intent: `pi_${sessionId}`,
-          payment_status: "paid",
-          amount_total: 1500,
-          currency: "usd",
-          client_reference_id: cid,
-          metadata: { offer: "single_entity_dossier_15" },
-          customer_details: { email },
-          custom_fields: [{ key: "entity_target", text: { value: "USDOT 9876543" } }],
-        },
-      },
-    });
+  const postWebhook = async (evObj) => {
+    const raw = JSON.stringify(evObj);
     const res = await worker.fetch(
       new Request("https://signals.estcheck.com/api/stripe-webhook", {
         method: "POST",
@@ -257,13 +250,51 @@ test("end-to-end 8-stage MCP commercial funnel: tool call -> /go/continue -> Str
     assert.equal(res.status, 200);
   };
 
-  await sendPaidWebhook("cs_live_ent2_001", "buyer@example.com");
+  // 3. Verified Stripe checkout.session.completed webhook + duplicate replay idempotency
+  const makePaidEvent = (sessionId, email, refCid) => ({
+    id: `evt_${sessionId}`,
+    livemode: true,
+    type: "checkout.session.completed",
+    data: {
+      object: {
+        id: sessionId,
+        payment_intent: `pi_${sessionId}`,
+        payment_status: "paid",
+        amount_total: 1500,
+        currency: "usd",
+        client_reference_id: refCid,
+        metadata: { offer: "single_entity_dossier_15" },
+        customer_details: { email },
+        custom_fields: [{ key: "entity_target", text: { value: "USDOT 9876543" } }],
+      },
+    },
+  });
+
+  await postWebhook(makePaidEvent("cs_live_ent3_001", "buyer@example.com", cid));
+  // Duplicate delivery must be completely idempotent (zero double counting)
+  await postWebhook(makePaidEvent("cs_live_ent3_001", "buyer@example.com", cid));
   // Returning purchase by same email increments RETURNING_PURCHASE
-  await sendPaidWebhook("cs_live_ent2_002", "buyer@example.com");
+  await postWebhook(makePaidEvent("cs_live_ent3_002", "buyer@example.com", cid));
+
+  // Separate abandoned session records verified CHECKOUT_STARTED + CHECKOUT_EXPIRED (idempotently)
+  const expiredEv = {
+    id: "evt_exp_ent3_001",
+    livemode: true,
+    type: "checkout.session.expired",
+    data: {
+      object: {
+        id: "cs_live_exp_001",
+        client_reference_id: "cid_expired_journey_001",
+        metadata: { offer: "custom_backfill_extract_49" },
+      },
+    },
+  };
+  await postWebhook(expiredEv);
+  await postWebhook(expiredEv);
 
   // 4. Paid fulfillment download records REPORT_DELIVERED
   const rec = await env.DB.prepare("SELECT fulfillment_token FROM realized_payments WHERE checkout_session_id = ?")
-    .bind("cs_live_ent2_001")
+    .bind("cs_live_ent3_001")
     .first();
   const dlRes = await worker.fetch(
     new Request(`https://signals.estcheck.com/fulfill/download?token=${encodeURIComponent(rec.fulfillment_token)}&format=json`),
@@ -275,17 +306,76 @@ test("end-to-end 8-stage MCP commercial funnel: tool call -> /go/continue -> Str
   const funnelRes = await worker.fetch(new Request("https://signals.estcheck.com/api/funnel"), env);
   assert.equal(funnelRes.status, 200);
   const funnelJson = await funnelRes.json();
-  assert.equal(funnelJson.commercial_funnel.schema, "dws-commercial-funnel@1.0");
+  const summary = funnelJson.commercial_funnel;
+  assert.equal(summary.schema, "dws-commercial-funnel@1.1");
   for (const stage of FUNNEL_STAGES) {
-    assert.ok(funnelJson.commercial_funnel.stages[stage] >= 1, `expected stage ${stage} >= 1`);
+    assert.ok(summary.stages[stage] >= 1, `expected stage ${stage} >= 1`);
   }
-  assert.equal(funnelJson.commercial_funnel.stages.PAYMENT_CONFIRMED, 2);
-  assert.equal(funnelJson.commercial_funnel.stages.RETURNING_PURCHASE, 1);
-  assert.equal(funnelJson.commercial_funnel.stages.REPORT_DELIVERED, 1);
-  assert.equal(funnelJson.commercial_funnel.strict_cash_basis.verified_paid_orders, 2);
-  assert.equal(funnelJson.commercial_funnel.strict_cash_basis.realized_net_cash_usd, 30);
+  assert.equal(summary.stages.PAYMENT_CONFIRMED, 2);
+  assert.equal(summary.stages.CHECKOUT_EXPIRED, 1);
+  assert.equal(summary.stages.RETURNING_PURCHASE, 1);
+  assert.equal(summary.stages.REPORT_DELIVERED, 1);
+  assert.equal(summary.strict_cash_basis.verified_paid_orders, 2);
+  assert.equal(summary.strict_cash_basis.realized_net_cash_usd, 30);
+  // 2 tracked journeys started (1 paid repeat journey + 1 expired journey) -> 1 converted => 0.5000
+  assert.deepEqual(summary.tracked_checkout_journeys, {
+    redirects: 1,
+    starts: 2,
+    expired: 1,
+    converted: 1,
+    from_offer: 1,
+  });
+  assert.equal(summary.conversion_rates.checkout_started_to_paid, 0.5);
+  assert.equal(summary.conversion_rates.checkout_redirected_to_paid, 1);
+
+  // 6. Refund immediately revokes fulfillment token download (403) and drops net realized cash
+  await postWebhook({
+    id: "evt_ref_ent3_001",
+    livemode: true,
+    type: "charge.refunded",
+    data: { object: { payment_intent: "pi_cs_live_ent3_001", amount_refunded: 1500 } },
+  });
+  const revokedDl = await worker.fetch(
+    new Request(`https://signals.estcheck.com/fulfill/download?token=${encodeURIComponent(rec.fulfillment_token)}&format=json`),
+    env,
+  );
+  assert.equal(revokedDl.status, 403);
+  const postRefundFunnel = await (await worker.fetch(new Request("https://signals.estcheck.com/api/funnel"), env)).json();
+  assert.equal(postRefundFunnel.commercial_funnel.strict_cash_basis.realized_net_cash_usd, 15);
 
   // Pure unit check on summarizeCommercialFunnel zero-division safety
   const emptySummary = summarizeCommercialFunnel({});
   assert.equal(emptySummary.conversion_rates.substantive_to_paid_overall, 0);
+});
+
+test("unlinked orders and raw payment events cannot inflate tracked conversion or ledger counts", () => {
+  for (const [events, orders] of [[1, 0], [0, 3]]) {
+    const summary = summarizeCommercialFunnel({
+      funnelRows: [{ stage: "CHECKOUT_STARTED", c: 1 }, { stage: "PAYMENT_CONFIRMED", c: events }],
+      paymentSummary: { paid_orders: orders },
+    });
+    assert.equal(summary.stages.PAYMENT_CONFIRMED_VERIFIED_LEDGER, orders);
+    assert.equal(summary.conversion_rates.checkout_started_to_paid, 0);
+  }
+});
+
+test("classifyToolCallSessions separates 4+ tool automated directory sweeps and status pings from interactive sessions", () => {
+  const audit = classifyToolCallSessions([
+    // Automated 5-tool directory sweep within 3 seconds
+    { observed_utc: "2026-12-22T05:07:32Z", tool_name: "get_archive_status" },
+    { observed_utc: "2026-12-22T05:07:33Z", tool_name: "lookup_usdot_motus" },
+    { observed_utc: "2026-12-22T05:07:33Z", tool_name: "query_motus_events" },
+    { observed_utc: "2026-12-22T05:07:34Z", tool_name: "query_form_d_filings" },
+    { observed_utc: "2026-12-22T05:07:35Z", tool_name: "query_federal_awards" },
+    // Standalone status health ping
+    { observed_utc: "2026-12-22T06:00:00Z", tool_name: "get_archive_status" },
+    // Genuine interactive 2-call session
+    { observed_utc: "2026-12-22T08:10:00Z", tool_name: "lookup_usdot_motus" },
+    { observed_utc: "2026-12-22T08:10:04Z", tool_name: "check_dossier_coverage" },
+  ]);
+  assert.equal(audit.automated_sweep_sessions, 1);
+  assert.equal(audit.automated_sweep_calls, 5);
+  assert.equal(audit.standalone_status_pings, 1);
+  assert.equal(audit.interactive_sessions, 1);
+  assert.equal(audit.interactive_substantive_calls, 2);
 });

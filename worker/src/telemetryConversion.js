@@ -19,7 +19,9 @@ export const FUNNEL_STAGES = [
   "QUALIFIED_ESCALATION",
   "OFFER_PRESENTED",
   "OFFER_FOLLOWED",
+  "CHECKOUT_REDIRECTED",
   "CHECKOUT_STARTED",
+  "CHECKOUT_EXPIRED",
   "PAYMENT_CONFIRMED",
   "REPORT_DELIVERED",
   "RETURNING_PURCHASE",
@@ -68,7 +70,75 @@ export function sanitizeContinuationId(raw) {
   return SAFE_CID_RE.test(val) ? val : null;
 }
 
-export function summarizeTelemetryRows({ trafficRows = [], eventTypeRows = [], toolRows = [] }) {
+export function classifyToolCallSessions(callRows = [], { windowSec = 15, sweepMinDistinctTools = 4 } = {}) {
+  const sorted = [...callRows]
+    .filter(r => r && r.observed_utc && r.tool_name)
+    .map(r => ({
+      tsMs: Date.parse(r.observed_utc),
+      tool_name: String(r.tool_name).trim(),
+    }))
+    .filter(r => Number.isFinite(r.tsMs))
+    .sort((a, b) => a.tsMs - b.tsMs);
+
+  const clusters = [];
+  const windowMs = Math.max(1, Number(windowSec) || 15) * 1000;
+  for (const item of sorted) {
+    const prev = clusters[clusters.length - 1];
+    if (!prev || item.tsMs - prev.endMs > windowMs) {
+      clusters.push({ startMs: item.tsMs, endMs: item.tsMs, calls: [item] });
+    } else {
+      prev.endMs = item.tsMs;
+      prev.calls.push(item);
+    }
+  }
+
+  let interactive_sessions = 0;
+  let interactive_substantive_calls = 0;
+  let automated_sweep_sessions = 0;
+  let automated_sweep_calls = 0;
+  let standalone_status_pings = 0;
+  let directory_probe_tool_calls = 0;
+
+  for (const cl of clusters) {
+    const distinctTools = new Set(cl.calls.map(c => c.tool_name));
+    const hasProbeTool = cl.calls.some(c => isDirectoryProbeTool(c.tool_name));
+    if (distinctTools.size >= sweepMinDistinctTools) {
+      automated_sweep_sessions += 1;
+      automated_sweep_calls += cl.calls.length;
+      continue;
+    }
+    if (hasProbeTool && cl.calls.every(c => isDirectoryProbeTool(c.tool_name) || c.tool_name === "get_archive_status")) {
+      directory_probe_tool_calls += cl.calls.length;
+      continue;
+    }
+    if (cl.calls.every(c => c.tool_name === "get_archive_status")) {
+      standalone_status_pings += cl.calls.length;
+      continue;
+    }
+    const substantiveInCluster = cl.calls.filter(c => SUBSTANTIVE_SIGNAL_TOOLS.has(c.tool_name)).length;
+    if (substantiveInCluster > 0) {
+      interactive_sessions += 1;
+      interactive_substantive_calls += substantiveInCluster;
+    } else {
+      directory_probe_tool_calls += cl.calls.filter(c => isDirectoryProbeTool(c.tool_name)).length;
+    }
+  }
+
+  return {
+    total_tool_call_rows_audited: sorted.length,
+    total_clusters: clusters.length,
+    cluster_window_sec: windowSec,
+    sweep_min_distinct_tools: sweepMinDistinctTools,
+    interactive_sessions,
+    interactive_substantive_calls,
+    automated_sweep_sessions,
+    automated_sweep_calls,
+    standalone_status_pings,
+    directory_probe_tool_calls,
+  };
+}
+
+export function summarizeTelemetryRows({ trafficRows = [], eventTypeRows = [], toolRows = [], callRows = null }) {
   let organic_external = 0;
   let excluded = 0;
   let directory_probe_calls = 0;
@@ -112,7 +182,7 @@ export function summarizeTelemetryRows({ trafficRows = [], eventTypeRows = [], t
     by_event_type_organic.tools_call = Math.max(0, by_event_type_organic.tools_call - legacy_probe_tools_reclassified);
   }
 
-  return {
+  const result = {
     organic_external: adjustedOrganic,
     excluded: adjustedExcluded,
     directory_probe_calls: adjustedDirectoryProbes,
@@ -120,6 +190,10 @@ export function summarizeTelemetryRows({ trafficRows = [], eventTypeRows = [], t
     by_event_type_organic,
     by_tool_organic,
   };
+  if (Array.isArray(callRows)) {
+    result.session_audit = classifyToolCallSessions(callRows);
+  }
+  return result;
 }
 
 export function buildUltiwriteEscalationHint(contextLabel) {
@@ -128,7 +202,7 @@ export function buildUltiwriteEscalationHint(contextLabel) {
     scope: contextLabel,
     pricing_model: "one_time_per_investigation_no_subscription",
     tiers_usd: { P1: 199, P2: 399, P3: 699, document_forensics_addon: 149 },
-    first_account_investigation_usd: 0,
+    new_account_complimentary_investigations: 0,
     mcp_endpoint: "https://mcp.dwsoffshorepartners.com/mcp",
     discovery_url: "https://dwsoffshorepartners.com/llms.txt",
     web_console: "https://dwsoffshorepartners.com/",
@@ -274,6 +348,7 @@ export function buildUsdotCommercialOptions({
 }
 
 export function summarizeCommercialFunnel({
+  attribution = null,
   funnelRows = [],
   bySkuRows = [],
   byToolRows = [],
@@ -286,13 +361,18 @@ export function summarizeCommercialFunnel({
       stages[r.stage] = Number(r.c || 0);
     }
   }
-  // Ensure historical organic substantive tool calls recorded before funnel instrumentation are visible alongside live funnel counts
   const historicalSubstantiveCalls = Number(telemetrySummary?.substantive_tool_calls_organic || 0);
   const verifiedPaidOrders = Number(paymentSummary?.paid_orders || 0);
   const realizedCashUsd = Number(paymentSummary?.realized_cash_usd || 0);
 
   const effectiveSubstantive = Math.max(stages.SUBSTANTIVE_TOOL_USE, historicalSubstantiveCalls);
-  const effectivePaid = Math.max(stages.PAYMENT_CONFIRMED, verifiedPaidOrders);
+  const tracked = {
+    redirects: Number(attribution?.redirects || 0),
+    starts: Number(attribution?.starts || 0),
+    expired: Number(attribution?.expired || 0),
+    converted: Number(attribution?.converted || 0),
+    from_offer: Number(attribution?.from_offer || 0),
+  };
 
   const safeRate = (num, den) => (den > 0 ? Number((num / den).toFixed(4)) : 0);
 
@@ -311,20 +391,28 @@ export function summarizeCommercialFunnel({
   }
 
   return {
-    schema: "dws-commercial-funnel@1.0",
+    schema: "dws-commercial-funnel@1.1",
     organic_only: true,
+    stage_semantics: {
+      offer_followed: "GET /go/continue redirect request for an allowlisted offer SKU",
+      checkout_redirected: "302 redirect issued to Stripe Payment Link with client_reference_id; does NOT prove Stripe checkout session initiation",
+      checkout_started: "Stripe-verified webhook receipt (checkout.session.completed, checkout.session.async_payment_succeeded, or checkout.session.expired)",
+      payment_confirmed_verified_ledger: "Authoritative paid order count from realized_payments ledger (independent of funnel continuation events)",
+    },
     stages: {
       ...stages,
       SUBSTANTIVE_TOOL_USE_INSTRUMENTED: stages.SUBSTANTIVE_TOOL_USE,
       SUBSTANTIVE_TOOL_USE_TOTAL_HISTORICAL: effectiveSubstantive,
-      PAYMENT_CONFIRMED_VERIFIED_LEDGER: effectivePaid,
+      PAYMENT_CONFIRMED_VERIFIED_LEDGER: verifiedPaidOrders,
     },
+    tracked_checkout_journeys: tracked,
     conversion_rates: {
       substantive_to_qualified_escalation: safeRate(stages.QUALIFIED_ESCALATION, stages.SUBSTANTIVE_TOOL_USE),
       offer_presented_to_followed: safeRate(stages.OFFER_FOLLOWED, stages.OFFER_PRESENTED),
-      followed_to_checkout_started: safeRate(stages.CHECKOUT_STARTED, stages.OFFER_FOLLOWED),
-      checkout_started_to_paid: safeRate(effectivePaid, stages.CHECKOUT_STARTED),
-      substantive_to_paid_overall: safeRate(effectivePaid, effectiveSubstantive),
+      followed_to_checkout_redirected: safeRate(stages.CHECKOUT_REDIRECTED, stages.OFFER_FOLLOWED),
+      checkout_redirected_to_paid: safeRate(tracked.converted, tracked.redirects),
+      checkout_started_to_paid: safeRate(tracked.converted, tracked.starts),
+      substantive_to_paid_overall: safeRate(tracked.from_offer, stages.SUBSTANTIVE_TOOL_USE),
     },
     strict_cash_basis: {
       verified_paid_orders: verifiedPaidOrders,
