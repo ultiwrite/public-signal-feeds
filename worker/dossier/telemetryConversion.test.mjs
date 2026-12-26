@@ -285,7 +285,22 @@ test("end-to-end 8-stage MCP commercial funnel: tool call -> /go/continue -> Str
   assert.equal(funnelJson.commercial_funnel.strict_cash_basis.verified_paid_orders, 2);
   assert.equal(funnelJson.commercial_funnel.strict_cash_basis.realized_net_cash_usd, 30);
 
+  const summary = funnelJson.commercial_funnel;
+  assert.deepEqual(summary.tracked_checkout_journeys, { starts: 1, converted: 1, from_offer: 1 });
+  assert.equal(summary.conversion_rates.checkout_started_to_paid, 1);
+
   // Pure unit check on summarizeCommercialFunnel zero-division safety
   const emptySummary = summarizeCommercialFunnel({});
   assert.equal(emptySummary.conversion_rates.substantive_to_paid_overall, 0);
+});
+
+test("unlinked orders and raw payment events cannot inflate tracked conversion or ledger counts", () => {
+  for (const [events, orders] of [[1, 0], [0, 3]]) {
+    const summary = summarizeCommercialFunnel({
+      funnelRows: [{stage: "CHECKOUT_STARTED", c: 1}, {stage: "PAYMENT_CONFIRMED", c: events}],
+      paymentSummary: {paid_orders: orders},
+    });
+    assert.equal(summary.stages.PAYMENT_CONFIRMED_VERIFIED_LEDGER, orders);
+    assert.equal(summary.conversion_rates.checkout_started_to_paid, 0);
+  }
 });
