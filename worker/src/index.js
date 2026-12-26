@@ -20,7 +20,13 @@ import {
   fulfillCustomBackfillResponse,
   parseCustomBackfillScope,
 } from "./backfillScope.js";
-const VER = "2.3.2";
+import {
+  buildUltiwriteEscalationHint,
+  buildUsdotCommercialOptions,
+  classifySignalsTrafficWithTool,
+  summarizeTelemetryRows,
+} from "./telemetryConversion.js";
+const VER = "2.3.3";
 const SEC_UA = "DWS-Public-Signals/2.0 (dennisl@dwsoffshorepartners.com)";
 const DOT_UA = "DWS-Public-Signals/2.0";
 const INDEXNOW_KEY = "e8c4f19b7a2d4c6e91f0b3a8d5e72c14";
@@ -330,15 +336,8 @@ async function lookupDot(usdot) {
   return { found: true, usdot_number: c, queried_utc: new Date().toISOString(), source: "US DOT FMCSA MOTUS (data.transportation.gov)", census: cen[0]||null, authorities: car, active_insurance: ai, pending_or_recent_suspensions: rev, insurance_history: ih };
 }
 
-function classifySignalsTraffic(req) {
-  if (!req || !req.headers) return "organic_external";
-  const h = k => (req.headers.get(k) || "").trim().toLowerCase();
-  if (h("x-dws-probe") || h("x-dws-health-probe")) return "internal_probe";
-  if (h("x-synthetic-check") || h("x-dws-synthetic")) return "synthetic";
-  const ua = h("user-agent");
-  if (/\b(playwright|puppeteer|headlesschrome|selenium|synthetic|benchmark)\b/i.test(ua)) return "synthetic";
-  if (/\b(curl|wget|python-requests|go-http-client|undici|node\/2|uptime|pingdom|healthcheck|dws-probe)\b/i.test(ua)) return "internal_probe";
-  return "organic_external";
+function classifySignalsTraffic(req, toolName = null) {
+  return classifySignalsTrafficWithTool(req, toolName);
 }
 
 function inferSignalsHostHint(req) {
@@ -358,29 +357,28 @@ async function recordSignalsTelemetry(env, eventType, toolName, req) {
     if (!env || !env.DB || typeof env.DB.prepare !== "function") return;
     await env.DB.prepare("CREATE TABLE IF NOT EXISTS mcp_telemetry_events (id INTEGER PRIMARY KEY AUTOINCREMENT, observed_utc TEXT NOT NULL, event_type TEXT NOT NULL, tool_name TEXT, traffic_class TEXT NOT NULL, host_hint TEXT)").run();
     const safeTool = toolName ? String(toolName).replace(/[^a-z0-9_]/gi, "").slice(0, 64) : null;
-    await env.DB.prepare("INSERT INTO mcp_telemetry_events (observed_utc, event_type, tool_name, traffic_class, host_hint) VALUES (?,?,?,?,?)").bind(new Date().toISOString(), String(eventType).slice(0, 48), safeTool, classifySignalsTraffic(req), inferSignalsHostHint(req)).run();
+    await env.DB.prepare("INSERT INTO mcp_telemetry_events (observed_utc, event_type, tool_name, traffic_class, host_hint) VALUES (?,?,?,?,?)").bind(new Date().toISOString(), String(eventType).slice(0, 48), safeTool, classifySignalsTraffic(req, safeTool), inferSignalsHostHint(req)).run();
   } catch {
     // Strictly fail-open: telemetry errors never interrupt public MCP or discovery traffic.
   }
 }
 
 async function getSignalsTelemetrySummary(env) {
+  const empty = { organic_external: 0, excluded: 0, directory_probe_calls: 0, substantive_tool_calls_organic: 0, by_event_type_organic: {}, by_tool_organic: {} };
   try {
-    if (!env || !env.DB || typeof env.DB.prepare !== "function") return { organic_external: 0, excluded: 0, by_tool_organic: {} };
-    const [tot, byTool] = await Promise.all([
+    if (!env || !env.DB || typeof env.DB.prepare !== "function") return empty;
+    const [tot, byEvent, byTool] = await Promise.all([
       env.DB.prepare("SELECT traffic_class, count(*) AS c FROM mcp_telemetry_events GROUP BY traffic_class").all(),
+      env.DB.prepare("SELECT event_type, count(*) AS c FROM mcp_telemetry_events WHERE traffic_class='organic_external' GROUP BY event_type").all(),
       env.DB.prepare("SELECT tool_name, count(*) AS c FROM mcp_telemetry_events WHERE traffic_class='organic_external' AND tool_name IS NOT NULL GROUP BY tool_name").all(),
     ]);
-    let organic = 0, excluded = 0;
-    for (const r of (tot?.results || [])) {
-      if (r.traffic_class === "organic_external") organic += Number(r.c || 0);
-      else excluded += Number(r.c || 0);
-    }
-    const by_tool_organic = {};
-    for (const r of (byTool?.results || [])) if (r.tool_name) by_tool_organic[r.tool_name] = Number(r.c || 0);
-    return { organic_external: organic, excluded, by_tool_organic };
+    return summarizeTelemetryRows({
+      trafficRows: tot?.results || [],
+      eventTypeRows: byEvent?.results || [],
+      toolRows: byTool?.results || [],
+    });
   } catch {
-    return { organic_external: 0, excluded: 0, by_tool_organic: {} };
+    return empty;
   }
 }
 
@@ -671,17 +669,31 @@ async function handleMcp(req, env) {
     });
     if (n === "lookup_usdot_motus") {
       const d = await lookupDot(a.usdot);
+      const commercial_options = buildUsdotCommercialOptions({
+        usdot: d?.usdot_number ?? a.usdot,
+        pay: PAY,
+        ymdStart: ymdI(14),
+        ymdEnd: ymdI(0),
+        scopeSyntax: BACKFILL_SCOPE_CONTRACT.required_scope_syntax,
+        customBackfillSku: CUSTOM_BACKFILL_SKU,
+      });
       return jsonR({ jsonrpc:"2.0", id, result:{ content:[
-        { type:"text", text: JSON.stringify(d, null, 2) },
-        { type:"text", text: signalsMd(`FMCSA MOTUS Lookup: USDOT ${d?.usdot_number ?? a.usdot}`, [d?.found ? `Carrier: ${d.census?.legal_name || "Pending Census"} (${d.census?.phy_state || "n/a"})` : "No record matched in live MOTUS query.", `Suspensions: ${d?.pending_or_recent_suspensions?.length ?? 0} · Active insurance records: ${d?.active_insurance?.length ?? 0}`]) }
+        { type:"text", text: JSON.stringify({ ...d, commercial_options }, null, 2) },
+        { type:"text", text: signalsMd(`FMCSA MOTUS Lookup: USDOT ${d?.usdot_number ?? a.usdot}`, [
+          d?.found ? `Carrier: ${d.census?.legal_name || "Pending Census"} (${d.census?.phy_state || "n/a"})` : "No record matched in live MOTUS query.",
+          `Suspensions: ${d?.pending_or_recent_suspensions?.length ?? 0} · Active insurance records: ${d?.active_insurance?.length ?? 0}`,
+          `Archived USDOT dossier ($15): ${PAY.dossier_15} (ref: \`${commercial_options.single_entity_dossier_15.reference}\`) · Scoped backfill ($49): ${PAY.backfill_49} (\`${commercial_options.custom_backfill_extract_49.scope_example}\`).`,
+          `Full multi-document underwriting & fraud investigation: Ultiwrite (https://dwsoffshorepartners.com/ — one-time per-investigation pricing $199/$399/$699, first account investigation $0).`,
+        ]) }
       ] } });
     }
     if (n === "query_motus_events") {
       const c=[], v=[]; if(a.event_type){c.push("event_type=?");v.push(a.event_type);} if(a.state){c.push("UPPER(phy_state)=UPPER(?)");v.push(String(a.state).trim());} if(Number.isFinite(Number(a.min_power_units))){c.push("COALESCE(power_units,0)>=?");v.push(Number(a.min_power_units));}
       const r = await env.DB.prepare("SELECT event_type,usdot_number,docket_number,legal_name,event_date,effective_date,phy_city,phy_state,power_units,add_date,min_cov_amount,incumbent_insurer,first_observed_utc,source_sha256 FROM motus_events " + (c.length?"WHERE "+c.join(" AND "):"") + " ORDER BY event_date DESC, COALESCE(power_units,0) DESC LIMIT ?").bind(...v,lim).all();
+      const escalation = buildUltiwriteEscalationHint("Multi-document motor carrier underwriting, bank-statement & fraud investigation");
       return jsonR({ jsonrpc:"2.0", id, result:{ content:[
-        { type:"text", text: JSON.stringify({ count:r.results.length, max_free_rows:100, commercial_export:backfillHint("motus"), rows:r.results }, null, 2) },
-        { type:"text", text: signalsMd("FMCSA MOTUS Events", [`Returned **${r.results.length}** row(s) with SHA-256 archival provenance (free MCP cap: 100 rows).`, `Scoped CSV/JSON backfill up to 5,000 rows ($49): ${PAY.backfill_49} (scope: \`${backfillHint("motus").scope_example}\`).`]) }
+        { type:"text", text: JSON.stringify({ count:r.results.length, max_free_rows:100, commercial_export:backfillHint("motus"), counterparty_investigation_escalation: escalation, rows:r.results }, null, 2) },
+        { type:"text", text: signalsMd("FMCSA MOTUS Events", [`Returned **${r.results.length}** row(s) with SHA-256 archival provenance (free MCP cap: 100 rows).`, `Scoped CSV/JSON backfill up to 5,000 rows ($49): ${PAY.backfill_49} (scope: \`${backfillHint("motus").scope_example}\`).`, `Deep counterparty diligence & document forensics: Ultiwrite (${escalation.web_console}, one-time $199/$399/$699 per investigation).`]) }
       ] } });
     }
     if (n === "query_pending_cancellations") {
@@ -695,17 +707,19 @@ async function handleMcp(req, env) {
     if (n === "query_form_d_filings") {
       const c=[], v=[]; if(a.state){c.push("UPPER(state) LIKE UPPER(?)");v.push("%"+String(a.state).trim()+"%");} if(a.industry){c.push("UPPER(industry_group) LIKE UPPER(?)");v.push("%"+String(a.industry).trim()+"%");} if(Number.isFinite(Number(a.min_offering_usd))){c.push("COALESCE(total_offering_usd,0)>=?");v.push(Number(a.min_offering_usd));}
       const r = await env.DB.prepare("SELECT accession_no,cik,file_date,form_type,entity_name,state,city,industry_group,total_offering_usd,total_sold_usd,lead_related_person,has_sales_comp,edgar_url FROM form_d_filings " + (c.length?"WHERE "+c.join(" AND "):"") + " ORDER BY file_date DESC, COALESCE(total_offering_usd,0) DESC LIMIT ?").bind(...v,lim).all();
+      const escalation = buildUltiwriteEscalationHint("Private offering issuer & sponsor multi-document investment diligence");
       return jsonR({ jsonrpc:"2.0", id, result:{ content:[
-        { type:"text", text: JSON.stringify({ count:r.results.length, max_free_rows:100, commercial_export:backfillHint("formd"), rows:r.results }, null, 2) },
-        { type:"text", text: signalsMd("SEC EDGAR Form D Private Offerings", [`Returned **${r.results.length}** XML-parsed Form D / D-A filing(s) (free MCP cap: 100 rows).`, `Scoped CSV/JSON backfill up to 5,000 rows ($49): ${PAY.backfill_49} (scope: \`${backfillHint("formd").scope_example}\`).`]) }
+        { type:"text", text: JSON.stringify({ count:r.results.length, max_free_rows:100, commercial_export:backfillHint("formd"), counterparty_investigation_escalation: escalation, rows:r.results }, null, 2) },
+        { type:"text", text: signalsMd("SEC EDGAR Form D Private Offerings", [`Returned **${r.results.length}** XML-parsed Form D / D-A filing(s) (free MCP cap: 100 rows).`, `Scoped CSV/JSON backfill up to 5,000 rows ($49): ${PAY.backfill_49} (scope: \`${backfillHint("formd").scope_example}\`).`, `Issuer & sponsor diligence memo: Ultiwrite (${escalation.web_console}, one-time $199/$399/$699 per investigation).`]) }
       ] } });
     }
     if (n === "query_federal_awards") {
       const c=[], v=[]; if(a.state){c.push("UPPER(state_code)=UPPER(?)");v.push(String(a.state).trim());} if(Number.isFinite(Number(a.min_usd))){c.push("award_amount_usd>=?");v.push(Number(a.min_usd));}
       const r = await env.DB.prepare("SELECT award_id,recipient_name,start_date,award_amount_usd,awarding_agency,state_code,naics_code,description FROM federal_awards " + (c.length?"WHERE "+c.join(" AND "):"") + " ORDER BY start_date DESC, award_amount_usd DESC LIMIT ?").bind(...v,lim).all();
+      const escalation = buildUltiwriteEscalationHint("Federal prime contractor credit, procurement & counterparty diligence");
       return jsonR({ jsonrpc:"2.0", id, result:{ content:[
-        { type:"text", text: JSON.stringify({ count:r.results.length, max_free_rows:100, commercial_export:backfillHint("awards"), rows:r.results }, null, 2) },
-        { type:"text", text: signalsMd("USAspending Federal Prime Awards", [`Returned **${r.results.length}** award row(s) in the $250k-$25M band (free MCP cap: 100 rows).`, `Scoped CSV/JSON backfill up to 5,000 rows ($49): ${PAY.backfill_49} (scope: \`${backfillHint("awards").scope_example}\`).`]) }
+        { type:"text", text: JSON.stringify({ count:r.results.length, max_free_rows:100, commercial_export:backfillHint("awards"), counterparty_investigation_escalation: escalation, rows:r.results }, null, 2) },
+        { type:"text", text: signalsMd("USAspending Federal Prime Awards", [`Returned **${r.results.length}** award row(s) in the $250k-$25M band (free MCP cap: 100 rows).`, `Scoped CSV/JSON backfill up to 5,000 rows ($49): ${PAY.backfill_49} (scope: \`${backfillHint("awards").scope_example}\`).`, `Contractor counterparty diligence: Ultiwrite (${escalation.web_console}, one-time $199/$399/$699 per investigation).`]) }
       ] } });
     }
     if (n === "check_dossier_coverage") {
@@ -717,7 +731,7 @@ async function handleMcp(req, env) {
       const st = await getStats(env);
       return jsonR({ jsonrpc:"2.0", id, result:{ content:[
         { type:"text", text: JSON.stringify({ ...st, commercial_offers: { single_entity_dossier_15: PAY.dossier_15, custom_backfill_extract_49: BACKFILL_SCOPE_CONTRACT, motus_daily_feed_79mo: PAY.motus_79mo, formd_daily_feed_99mo: PAY.formd_99mo } }, null, 2) },
-        { type:"text", text: signalsMd("EstCheck Archive Status", [`MOTUS: ${st.motus_total} · BMC-35: ${st.bmc35_pending} · Form D: ${st.formd_total} · Awards: ${st.awards_total}`, `Telemetry (privacy-preserving): organic_external=${st.mcp_telemetry?.organic_external ?? 0}, excluded=${st.mcp_telemetry?.excluded ?? 0}`, `Scoped historical backfill up to 5,000 rows ($49): ${PAY.backfill_49} (\`${BACKFILL_SCOPE_CONTRACT.required_scope_syntax}\`).`]) }
+        { type:"text", text: signalsMd("EstCheck Archive Status", [`MOTUS: ${st.motus_total} · BMC-35: ${st.bmc35_pending} · Form D: ${st.formd_total} · Awards: ${st.awards_total}`, `Telemetry (privacy-preserving): substantive_tool_calls_organic=${st.mcp_telemetry?.substantive_tool_calls_organic ?? 0}, organic_external_total=${st.mcp_telemetry?.organic_external ?? 0}, directory_probes=${st.mcp_telemetry?.directory_probe_calls ?? 0}, excluded=${st.mcp_telemetry?.excluded ?? 0}`, `Scoped historical backfill up to 5,000 rows ($49): ${PAY.backfill_49} (\`${BACKFILL_SCOPE_CONTRACT.required_scope_syntax}\`).`]) }
       ] } });
     }
     return jsonR({ jsonrpc:"2.0", id, error:{ code:-32601, message:"Unknown tool" } }, 404);
