@@ -124,9 +124,14 @@ export async function fetchSecFormDIndex({
   const eftsHeaders = { "user-agent": userAgent, accept: "application/json" };
   const allHits = [];
   let upstreamTotal = 0;
+  let exactTotal = false;
   let pagesFetched = 0;
   let partialIndex = false;
   let indexWarning = null;
+  const markPartial = (warning) => {
+    partialIndex = true;
+    indexWarning = indexWarning ? indexWarning + "; " + warning : warning;
+  };
 
   for (let pageIdx = 0; pageIdx < maxPages; pageIdx++) {
     const from = pageIdx * 100;
@@ -162,18 +167,45 @@ export async function fetchSecFormDIndex({
       break;
     }
 
-    const j = await res.json();
-    if (pageIdx === 0) {
-      upstreamTotal = Number(j?.hits?.total?.value || 0);
+    let j;
+    try {
+      j = await res.json();
+    } catch {
+      markPartial("EFTS invalid JSON at from=" + from);
+      break;
     }
-    const batch = Array.isArray(j?.hits?.hits) ? j.hits.hits : [];
+    if (!Array.isArray(j?.hits?.hits)) {
+      markPartial("EFTS missing hits at from=" + from);
+      break;
+    }
+    const total = j?.hits?.total;
+    const hasTotal = Number.isSafeInteger(total?.value) && total.value >= 0;
+    const isExact = hasTotal && (total.relation === undefined || total.relation === "eq");
+    if (pageIdx === 0) {
+      upstreamTotal = hasTotal ? total.value : 0;
+      exactTotal = isExact;
+      if (!isExact) markPartial("EFTS total absent or lower bound");
+    } else if (!isExact || !exactTotal || total.value !== upstreamTotal) {
+      markPartial("EFTS total changed or is not exact at from=" + from);
+      exactTotal = false;
+    }
+    const batch = j.hits.hits;
     allHits.push(...batch);
     pagesFetched += 1;
-    if (batch.length < 100 || allHits.length >= upstreamTotal) break;
+    if (batch.length < 100 || (exactTotal && allHits.length >= upstreamTotal)) break;
+  }
+
+  // A genuine zero-match index is a successful, bounded observation, not an outage.
+  if (pagesFetched > 0 && exactTotal && upstreamTotal === 0 && allHits.length === 0 && !partialIndex) {
+    return { filings: [], upstreamTotal: 0, pagesFetched, sourceMode: "sec_efts_root_d", partialIndex: false, indexWarning: null };
   }
 
   if (allHits.length > 0) {
     const filings = normalizeEftsFormDHits(allHits, enddt);
+    if (!exactTotal || filings.length !== upstreamTotal) {
+      markPartial("EFTS normalized accession coverage " + filings.length + "/" + (exactTotal ? upstreamTotal : "unknown") +
+        (pagesFetched >= maxPages ? " (page cap reached)" : ""));
+    }
     return {
       filings,
       upstreamTotal: Math.max(upstreamTotal, filings.length),

@@ -182,3 +182,42 @@ test("parseFormDPrimaryXml extracts offering metadata and decodes XML entities",
   assert.equal(parsed.leadRelatedPerson, "Jane O'Connor");
   assert.equal(parsed.hasSalesComp, 1);
 });
+
+// Bounded rolling-window coverage regression cases. No live provider calls.
+const hits=(n,offset=0)=>Array.from({length:n},(_,i)=>({_source:{adsh:'0001000000-26-'+String(offset+i+1).padStart(6,'0'),ciks:['1000000'],file_date:'2026-12-23',form:i%2?'D':'D/A',display_names:['Synthetic issuer']}}));
+const response=(h,total)=>new Response(JSON.stringify({hits:{total,hits:h}}))
+async function execute(handler,maxPages=2){
+ let calls=0,atom=0;
+ try{
+   const result=await fetchSecFormDIndex({startdt:'2026-12-16',enddt:'2026-12-23',userAgent:'Test synthetic',sleepImpl:async()=>{},pageDelayMs:0,maxPages,fetchImpl:async url=>{
+     calls++; if(!url.includes('efts.sec.gov')){atom++;return new Response('should not request Atom',{status:500})}
+     return handler(Number(new URL(url).searchParams.get('from')))
+   }})
+   return {result,calls,atom}
+ }catch(e){return {error:e.message,calls,atom}}
+}
+const scenarios=[
+ ['page cap',f=>response(hits(100,f),{value:250,relation:'eq'}),1,x=>x.result?.partialIndex===true && x.result.filings.length===100 && /page cap/.test(x.result.indexWarning)],
+ ['short page',()=>response(hits(2),{value:10,relation:'eq'}),2,x=>x.result?.partialIndex===true && x.result.filings.length===2],
+ ['duplicate match',()=>response([hits(1)[0],hits(1)[0]],{value:2,relation:'eq'}),2,x=>x.result?.partialIndex===true && x.result.filings.length===1],
+ ['missing total',()=>response(hits(2),undefined),2,x=>x.result?.partialIndex===true && x.result.filings.length===2],
+ ['lower bound',()=>response(hits(2),{value:2,relation:'gte'}),2,x=>x.result?.partialIndex===true && x.result.filings.length===2],
+ ['malformed second page',offset=>offset?new Response('<html>bad</html>'):response(hits(100),{value:250,relation:'eq'}),2,x=>x.result?.partialIndex===true && x.result.filings.length===100 && x.atom===0],
+ ['missing hits second page',offset=>offset?new Response(JSON.stringify({hits:{total:{value:250}}})):response(hits(100),{value:250,relation:'eq'}),2,x=>x.result?.partialIndex===true && x.result.filings.length===100],
+ ['changed total',offset=>offset?response(hits(1,100),{value:101,relation:'eq'}):response(hits(100),{value:150,relation:'eq'}),2,x=>x.result?.partialIndex===true && x.result.filings.length===101],
+ ['valid empty',()=>response([],{value:0,relation:'eq'}),2,x=>x.result?.partialIndex===false && x.result.filings.length===0 && x.atom===0],
+ ['exact complete',()=>response(hits(2),{value:2,relation:'eq'}),2,x=>x.result?.partialIndex===false && x.result.filings.length===2 && x.atom===0],
+];
+for(const [label,handler,maxPages,predicate] of scenarios) {
+  test("Form D index coverage: "+label, async () => {
+    const outcome=await execute(handler,maxPages)
+    assert.ok(predicate(outcome),label)
+  })
+}
+test("observed 930-hit window and default six-page cap cannot claim complete coverage", async () => {
+  const outcome=await execute(offset=>response(hits(100,offset),{value:930,relation:'eq'}),6)
+  assert.equal(outcome.calls,6)
+  assert.equal(outcome.result.filings.length,600)
+  assert.equal(outcome.result.upstreamTotal,930)
+  assert.equal(outcome.result.partialIndex,true)
+})
