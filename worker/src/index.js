@@ -817,7 +817,7 @@ async function handleMcp(req, env) {
             continuationId: cid,
             establishedForFree: `Live FMCSA MOTUS check returned carrier census, ${d.active_insurance?.length ?? 0} active BIPD record(s), and ${d.pending_or_recent_suspensions?.length ?? 0} suspension notice(s) for USDOT ${d.usdot_number}.`,
             unresolvedGap: "Point-in-time free lookup omits SHA-256 archived longitudinal CSV/JSON history, bank/settlement statement verification, and cross-document fraud inspection.",
-            whyPaidAddsValue: "Instant $15 SHA-256 archived dossier packages verifiable CSV/JSON evidence immediately; Ultiwrite ($199/$399/$699, first account investigation $0) reconciles statements, domain history, and liens.",
+            whyPaidAddsValue: "Instant $15 SHA-256 archived dossier packages verifiable CSV/JSON evidence immediately; Ultiwrite (one-time $199/$399/$699 per investigation) reconciles statements, domain history, and liens.",
             primaryOffer: {
               sku: "single_entity_dossier_15",
               price_usd: 15,
@@ -829,7 +829,7 @@ async function handleMcp(req, env) {
             },
             alternativeOffers: [
               { sku: CUSTOM_BACKFILL_SKU, price_usd: 49, pricing_model: "one_time", deliverable: "Up to 5,000 scoped historical rows (CSV + JSON)", required_input: commercial_options.custom_backfill_extract_49.scope_example, checkout_url: PAY.backfill_49 },
-              { sku: "ultiwrite_investigation", price_usd: 199, pricing_model: "one_time_per_investigation_no_subscription", deliverable: "Full multi-document underwriting & fraud investigation (first eligible account investigation $0; tiers P1 $199 / P2 $399 / P3 $699)", required_input: "Carrier documents or entity packet via Ultiwrite web/MCP", checkout_url: "https://dwsoffshorepartners.com/request-access" },
+              { sku: "ultiwrite_investigation", price_usd: 199, pricing_model: "one_time_per_investigation_no_subscription", deliverable: "Full multi-document underwriting & fraud investigation (one-time per investigation: P1 $199 / P2 $399 / P3 $699)", required_input: "Carrier documents or entity packet via Ultiwrite web/MCP", checkout_url: "https://dwsoffshorepartners.com/pricing" },
             ],
           })
         : null;
@@ -840,7 +840,7 @@ async function handleMcp(req, env) {
           d?.found ? `Carrier: ${d.census?.legal_name || "Pending Census"} (${d.census?.phy_state || "n/a"})` : "No record matched in live MOTUS query.",
           `Suspensions: ${d?.pending_or_recent_suspensions?.length ?? 0} · Active insurance records: ${d?.active_insurance?.length ?? 0}`,
           `Archived USDOT dossier ($15): ${commercial_options.single_entity_dossier_15.tracked_continue_url} (ref: \`${commercial_options.single_entity_dossier_15.reference}\`) · Scoped backfill ($49): ${commercial_options.custom_backfill_extract_49.tracked_continue_url} (\`${commercial_options.custom_backfill_extract_49.scope_example}\`).`,
-          `Full multi-document underwriting & fraud investigation: Ultiwrite (https://dwsoffshorepartners.com/ — one-time per-investigation pricing $199/$399/$699, first account investigation $0).`,
+          `Full multi-document underwriting & fraud investigation: Ultiwrite (https://dwsoffshorepartners.com/pricing — one-time per-investigation pricing $199/$399/$699, no subscription required).`,
         ]) }
       ] } });
     }
@@ -870,7 +870,7 @@ async function handleMcp(req, env) {
             },
             alternativeOffers: [
               { sku: "single_entity_dossier_15", price_usd: 15, pricing_model: "one_time", deliverable: "Single-carrier archived dossier (CSV + JSON)", required_input: "Exact USDOT number", checkout_url: PAY.dossier_15 },
-              { sku: "ultiwrite_investigation", price_usd: 199, pricing_model: "one_time_per_investigation_no_subscription", deliverable: "Full counterparty underwriting investigation ($0 first eligible investigation; P1 $199 / P2 $399 / P3 $699)", required_input: "Carrier documents/identifiers", checkout_url: "https://dwsoffshorepartners.com/request-access" },
+              { sku: "ultiwrite_investigation", price_usd: 199, pricing_model: "one_time_per_investigation_no_subscription", deliverable: "Full counterparty underwriting investigation (P1 $199 / P2 $399 / P3 $699)", required_input: "Carrier documents/identifiers", checkout_url: "https://dwsoffshorepartners.com/pricing" },
             ],
           })
         : null;
@@ -906,7 +906,7 @@ async function handleMcp(req, env) {
             },
             alternativeOffers: [
               { sku: "single_entity_dossier_15", price_usd: 15, pricing_model: "one_time", deliverable: "Single USDOT archived dossier (CSV + JSON)", required_input: "Exact USDOT number", checkout_url: PAY.dossier_15 },
-              { sku: "ultiwrite_investigation", price_usd: 199, pricing_model: "one_time_per_investigation_no_subscription", deliverable: "Full carrier underwriting & document forensics ($0 first eligible investigation)", required_input: "Carrier COI and financial packet", checkout_url: "https://dwsoffshorepartners.com/request-access" },
+              { sku: "ultiwrite_investigation", price_usd: 199, pricing_model: "one_time_per_investigation_no_subscription", deliverable: "Full carrier underwriting & document forensics (P1 $199 / P2 $399 / P3 $699)", required_input: "Carrier COI and financial packet", checkout_url: "https://dwsoffshorepartners.com/pricing" },
             ],
           })
         : null;
@@ -930,7 +930,7 @@ async function handleMcp(req, env) {
             continuationId: cid,
             establishedForFree: `Returned ${r.results.length} XML-parsed SEC Form D / D-A filing(s) (free cap: 100 rows).`,
             unresolvedGap: "Form D XML summarizes self-reported offering amounts without cross-checking UCC liens, bank/operating financials, sponsor litigation, or document forensics.",
-            whyPaidAddsValue: "Scoped $49 backfill exports up to 5,000 parsed XML filings (CSV + JSON); Ultiwrite runs full issuer/sponsor multi-document diligence ($0 first eligible investigation, P1 $199 / P2 $399 / P3 $699).",
+            whyPaidAddsValue: "Scoped $49 backfill exports up to 5,000 parsed XML filings (CSV + JSON); Ultiwrite runs full issuer/sponsor multi-document diligence (one-time per investigation: P1 $199 / P2 $399 / P3 $699).",
             primaryOffer: {
               sku: CUSTOM_BACKFILL_SKU,
               price_usd: 49,
@@ -942,7 +942,7 @@ async function handleMcp(req, env) {
             },
             alternativeOffers: [
               { sku: "single_entity_dossier_15", price_usd: 15, pricing_model: "one_time", deliverable: "Single-issuer CIK archived dossier (CSV + JSON)", required_input: "Exact CIK number or legal entity name", checkout_url: PAY.dossier_15 },
-              { sku: "ultiwrite_investigation", price_usd: 199, pricing_model: "one_time_per_investigation_no_subscription", deliverable: "Issuer & sponsor diligence report ($0 first eligible account investigation)", required_input: "Offering memo/financials via Ultiwrite", checkout_url: "https://dwsoffshorepartners.com/request-access" },
+              { sku: "ultiwrite_investigation", price_usd: 199, pricing_model: "one_time_per_investigation_no_subscription", deliverable: "Issuer & sponsor diligence report (P1 $199 / P2 $399 / P3 $699)", required_input: "Offering memo/financials via Ultiwrite", checkout_url: "https://dwsoffshorepartners.com/pricing" },
             ],
           })
         : null;
@@ -977,7 +977,7 @@ async function handleMcp(req, env) {
               retrieval_mechanism: "Instant redirect to https://signals.estcheck.com/fulfill?session_id={CHECKOUT_SESSION_ID}",
             },
             alternativeOffers: [
-              { sku: "ultiwrite_investigation", price_usd: 199, pricing_model: "one_time_per_investigation_no_subscription", deliverable: "Full contractor credit & counterparty investigation ($0 first eligible investigation)", required_input: "Contractor documents or entity packet", checkout_url: "https://dwsoffshorepartners.com/request-access" },
+              { sku: "ultiwrite_investigation", price_usd: 199, pricing_model: "one_time_per_investigation_no_subscription", deliverable: "Full contractor credit & counterparty investigation (P1 $199 / P2 $399 / P3 $699)", required_input: "Contractor documents or entity packet", checkout_url: "https://dwsoffshorepartners.com/pricing" },
             ],
           })
         : null;
@@ -1009,7 +1009,7 @@ async function handleMcp(req, env) {
               retrieval_mechanism: "Instant redirect to https://signals.estcheck.com/fulfill?session_id={CHECKOUT_SESSION_ID}",
             },
             alternativeOffers: [
-              { sku: "ultiwrite_investigation", price_usd: 199, pricing_model: "one_time_per_investigation_no_subscription", deliverable: "Full multi-document investigation ($0 first eligible account investigation)", required_input: "Entity documents/identifiers", checkout_url: "https://dwsoffshorepartners.com/request-access" },
+              { sku: "ultiwrite_investigation", price_usd: 199, pricing_model: "one_time_per_investigation_no_subscription", deliverable: "Full multi-document investigation (P1 $199 / P2 $399 / P3 $699)", required_input: "Entity documents/identifiers", checkout_url: "https://dwsoffshorepartners.com/pricing" },
             ],
           })
         : null;
