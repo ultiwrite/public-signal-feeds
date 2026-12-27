@@ -230,7 +230,7 @@ export function resolveTrackedContinueRedirect({ sku, continuationId, pay }) {
     custom_backfill_extract_49: { baseUrl: pay.backfill_49, isStripeCheckout: true },
     motus_daily_feed_79mo: { baseUrl: pay.motus_79mo, isStripeCheckout: true },
     formd_daily_feed_99mo: { baseUrl: pay.formd_99mo, isStripeCheckout: true },
-    ultiwrite_investigation: { baseUrl: "https://dwsoffshorepartners.com/request-access", isStripeCheckout: false },
+    ultiwrite_investigation: { baseUrl: "https://dwsoffshorepartners.com/pricing", isStripeCheckout: false },
     ultiwrite_forensics_29: { baseUrl: "https://ultiwrite.tech/pricing", isStripeCheckout: false },
   };
   const entry = allowlist[cleanSku];
