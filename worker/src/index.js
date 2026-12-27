@@ -59,6 +59,27 @@ const BACKFILL_SCOPE_CONTRACT = {
   formats: ["csv", "json"],
 };
 const SKUS = new Set(["single_entity_dossier_15","custom_backfill_extract_49","motus_daily_feed_79mo","formd_daily_feed_99mo","institutional-archive-license"]);
+// Exact existing public checkout contracts, verified against the live Stripe
+// payment links (USD, no automatic tax or promotion codes). If a public link
+// or price is changed, update this contract with the corresponding offer.
+// Institutional licenses are separately negotiated; retain their legacy path.
+const PUBLIC_CHECKOUT_CONTRACTS = new Map([
+  ["single_entity_dossier_15", ["plink_1UnpBaJ19ihkTI27LmQe713O", "payment", 1500]],
+  ["custom_backfill_extract_49", ["plink_1UnpCNJ19ihkTI27LtlTZUZS", "payment", 4900]],
+  ["motus_daily_feed_79mo", ["plink_1UnpCNJ19ihkTI27eh118hjt", "subscription", 7900]],
+  ["formd_daily_feed_99mo", ["plink_1UnpCNJ19ihkTI27maNqLaby", "subscription", 9900]],
+]);
+function matchesPublicCheckoutContract(session, sku, expired = false) {
+  const contract = PUBLIC_CHECKOUT_CONTRACTS.get(sku);
+  if (!contract) return sku === "institutional-archive-license";
+  const [link, mode, cents] = contract;
+  return session.metadata?.product_family === "dws_public_signals" &&
+    session.payment_link === link && session.mode === mode &&
+    session.amount_total === cents && session.currency === "usd" &&
+    session.status === (expired ? "expired" : "complete") &&
+    session.payment_status === (expired ? "unpaid" : "paid") &&
+    typeof session.id === "string" && session.id.startsWith("cs_");
+}
 // Paid feed entitlements must match the advertised product. Retain the
 // existing institutional archive scope; one-time dossier/backfill use their
 // own validated fulfillment paths below.
@@ -1087,6 +1108,7 @@ export default {
         if (s.payment_status === "paid") {
           const sku = s.metadata?.offer || "unknown";
           if (!SKUS.has(sku)) return jsonR({ok:true,ignored:"unrelated_offer"}, 200, { "cache-control": "private, no-store" });
+          if (!matchesPublicCheckoutContract(s, sku)) return jsonR({ok:true,ignored:"checkout_contract_mismatch"}, 200, { "cache-control": "private, no-store" });
           const cf = (s.custom_fields || []).map(x => (x.key||"") + "=" + (x.text?.value||"")).join("; ");
           const tok = crypto.randomUUID().replace(/-/g,"") + crypto.randomUUID().replace(/-/g,"").slice(0,16);
           const customerEmail = s.customer_details?.email || null;
@@ -1113,6 +1135,7 @@ export default {
         const s = ev.data?.object || {};
         const sku = s.metadata?.offer || "unknown";
         if (SKUS.has(sku) && ev.id) {
+          if (!matchesPublicCheckoutContract(s, sku, true)) return jsonR({ok:true,ignored:"checkout_contract_mismatch"}, 200, { "cache-control": "private, no-store" });
           await env.DB.prepare(
             "CREATE TABLE IF NOT EXISTS processed_stripe_events (stripe_event_id TEXT PRIMARY KEY, event_type TEXT NOT NULL, observed_utc TEXT NOT NULL)",
           ).run();

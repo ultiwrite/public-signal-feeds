@@ -260,10 +260,13 @@ test("end-to-end commercial funnel: redirect honesty, webhook idempotency, repea
         id: sessionId,
         payment_intent: `pi_${sessionId}`,
         payment_status: "paid",
+        status: "complete",
+        mode: "payment",
+        payment_link: "plink_1UnpBaJ19ihkTI27LmQe713O",
         amount_total: 1500,
         currency: "usd",
         client_reference_id: refCid,
-        metadata: { offer: "single_entity_dossier_15" },
+        metadata: { offer: "single_entity_dossier_15", product_family: "dws_public_signals" },
         customer_details: { email },
         custom_fields: [{ key: "entity_target", text: { value: "USDOT 9876543" } }],
       },
@@ -285,7 +288,9 @@ test("end-to-end commercial funnel: redirect honesty, webhook idempotency, repea
       object: {
         id: "cs_live_exp_001",
         client_reference_id: "cid_expired_journey_001",
-        metadata: { offer: "custom_backfill_extract_49" },
+        payment_link: "plink_1UnpCNJ19ihkTI27LtlTZUZS",
+        status: "expired", payment_status: "unpaid", mode: "payment", amount_total: 4900, currency: "usd",
+        metadata: { offer: "custom_backfill_extract_49", product_family: "dws_public_signals" },
       },
     },
   };
@@ -378,4 +383,53 @@ test("classifyToolCallSessions separates 4+ tool automated directory sweeps and 
   assert.equal(audit.standalone_status_pings, 1);
   assert.equal(audit.interactive_sessions, 1);
   assert.equal(audit.interactive_substantive_calls, 2);
+});
+
+test("signed checkout events cannot confer public entitlements through a copied SKU or wrong price", async () => {
+  const env = createFunnelEnv();
+  const offers = [
+    ["single_entity_dossier_15", "plink_1UnpBaJ19ihkTI27LmQe713O", "payment", 1500],
+    ["custom_backfill_extract_49", "plink_1UnpCNJ19ihkTI27LtlTZUZS", "payment", 4900],
+    ["motus_daily_feed_79mo", "plink_1UnpCNJ19ihkTI27eh118hjt", "subscription", 7900],
+    ["formd_daily_feed_99mo", "plink_1UnpCNJ19ihkTI27maNqLaby", "subscription", 9900],
+  ];
+  let seq = 0;
+  async function send(offer, overrides = {}, type = "checkout.session.completed") {
+    const [sku, link, mode, amount] = offer;
+    const id = "cs_fixture_" + (++seq);
+    const raw = JSON.stringify({ id: "evt_" + id, livemode: true, type, data: { object: {
+      id, status: "complete", payment_status: "paid", payment_link: link, mode,
+      amount_total: amount, currency: "usd",
+      metadata: { offer: sku, product_family: "dws_public_signals" },
+      ...overrides,
+    } } });
+    const res = await worker.fetch(new Request("https://signals.estcheck.com/api/stripe-webhook", {
+      method: "POST", headers: { "stripe-signature": signStripe(raw, env.STRIPE_WEBHOOK_SECRET) }, body: raw
+    }), env);
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    const row = await env.DB.prepare("SELECT * FROM realized_payments WHERE checkout_session_id = ?").bind(id).first();
+    return { body, row };
+  }
+  for (const offer of offers) {
+    for (const bad of [
+      { payment_link: "plink_unrelated" }, { payment_link: null },
+      { amount_total: offer[3] - 1 }, { amount_total: String(offer[3]) },
+      { currency: "eur" }, { mode: offer[2] === "payment" ? "subscription" : "payment" },
+      { metadata: { offer: offer[0], product_family: "unrelated" } },
+      { status: "open" },
+    ]) {
+      const result = await send(offer, bad);
+      assert.equal(result.row, null, offer[0] + JSON.stringify(bad));
+      assert.equal(result.body.ignored, "checkout_contract_mismatch");
+    }
+    const valid = await send(offer);
+    assert.equal(valid.row.product_sku, offer[0]);
+    assert.equal(valid.row.amount_cents, offer[3]);
+  }
+  const wrongExpired = await send(offers[0], { status: "expired", payment_status: "unpaid", payment_link: "plink_unrelated" }, "checkout.session.expired");
+  assert.equal(wrongExpired.body.ignored, "checkout_contract_mismatch");
+  assert.equal(wrongExpired.row, null);
+  const validAsync = await send(offers[1], {}, "checkout.session.async_payment_succeeded");
+  assert.equal(validAsync.row.product_sku, offers[1][0]);
 });
