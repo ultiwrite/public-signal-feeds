@@ -519,3 +519,33 @@ describe("Purchased recurring feed scope and truthful delivery", () => {
     assert.equal(db.prepare("SELECT count(*) AS c FROM commercial_funnel_events WHERE stage='REPORT_DELIVERED'").get().c,1);
   });
 });
+
+describe("public coverage disclosure before checkout", () => {
+  it("renders current partial and unknown coverage without promising exhaustive records", async () => {
+    const {db, env} = createTestEnv();
+    db.exec("INSERT INTO ingestion_cursors (stream,status,coverage_pct,ingested_total,upstream_total) VALUES ('sec_form_d','draining',71.8,772,1075),('fmcsa_motus_events','complete',100,4247,349),('fmcsa_bmc35_pending','draining',80.2,1929,2405)");
+    const r=await worker.fetch(new Request("https://signals.estcheck.com/"),env);
+    assert.equal(r.status,200);
+    const html=await r.text();
+    assert.doesNotMatch(html,/Captured Complete|COMPLETE LONGITUDINAL|paginated to completeness|Live complete|Complete post-L/i);
+    assert.match(html,/SEC Form D: acquisition incomplete/);
+    assert.match(html,/BMC-35: acquisition incomplete/);
+    assert.match(html,/MOTUS: tracked window reported complete/);
+    assert.match(html,/Federal awards: status unknown/);
+    assert.match(html,/includes amendments; not capital raised/);
+    assert.ok(html.indexOf("Current archive coverage") < html.indexOf("Buy Now — $15"));
+    assert.match(html,/href='\/api\/control-plane'/);
+  });
+  it("directs assistants to status before paid scope rather than promising complete capture", async () => {
+    const {env}=createTestEnv();
+    const r=await worker.fetch(new Request("https://signals.estcheck.com/llms.txt"),env);
+    assert.match(await r.text(),/Coverage: check get_archive_status before buying; archive records may be incomplete/);
+    const res=await worker.fetch(new Request("https://signals.estcheck.com/mcp",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({jsonrpc:"2.0",id:1,method:"tools/list",params:{}})}),env);
+    const tools=(await res.json()).result.tools;
+    for(const name of ["query_motus_events","query_form_d_filings"]){
+      const desc=tools.find(x=>x.name===name).description;
+      assert.doesNotMatch(desc,/\bcomplete\b/);
+      assert.match(desc,/get_archive_status/);
+    }
+  });
+});
