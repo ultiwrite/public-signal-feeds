@@ -96,3 +96,8 @@ node cli/dws-signals.mjs status
 
 - `actors/fmcsa-motus-events` (`motus-event-record` @ $0.02/record)
 - `actors/sec-form-d-daily` (`form-d-filing-parsed` @ $0.02/filing)
+
+## Security
+
+Internal defensive notes and isolated regression instructions: [`SECURITY.md`](SECURITY.md). Do not paste live checkout session IDs, fulfillment tokens, or buyer emails into public issues.
+

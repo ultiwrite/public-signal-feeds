@@ -1,0 +1,37 @@
+{
+  "name": "aegis-public-signal-feeds-isolated",
+  "assignment_id": "UW-AEGIS-DEFENSIVE-SECURITY-I",
+  "mode": "isolated-synthetic",
+  "runtime": {
+    "node_minimum": "20",
+    "database": "node:sqlite DatabaseSync :memory:",
+    "network": "forbidden-for-defensive-suite",
+    "production_bindings": false
+  },
+  "forbidden": [
+    "production D1 database_id b69890fc-8953-4ae6-8f27-bfbeda3f8b68",
+    "production R2 bucket dws-public-signals-archive",
+    "live Stripe webhook signing",
+    "POST https://signals.estcheck.com/api/harvest",
+    "POST https://signals.estcheck.com/api/backfill-v2",
+    "POST https://signals.estcheck.com/api/stripe-webhook",
+    "customer emails, session IDs, or fulfillment tokens from production"
+  ],
+  "allowed_fixtures": [
+    "synthetic checkout sessions prefixed cs_aegis_",
+    "synthetic emails @example.test",
+    "synthetic fulfillment tokens prefixed tok_aegis_",
+    "in-memory D1/R2 doubles"
+  ],
+  "suites": [
+    "worker/dossier/test.mjs",
+    "worker/dossier/search.test.mjs",
+    "worker/dossier/backfillScope.test.mjs",
+    "worker/dossier/commercialFulfillment.test.mjs",
+    "worker/dossier/formd.test.mjs",
+    "worker/dossier/socrataRetry.test.mjs",
+    "worker/dossier/telemetryConversion.test.mjs",
+    "worker/dossier/aegisDefensive.test.mjs",
+    "cli/watch.test.mjs"
+  ]
+}

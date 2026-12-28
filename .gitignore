@@ -1,0 +1,7 @@
+# Local secrets and Worker state — never commit real credentials.
+.dev.vars
+.env
+.env.*
+!.env.example
+.wrangler/
+node_modules/
