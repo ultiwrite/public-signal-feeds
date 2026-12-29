@@ -503,6 +503,43 @@ async function getCommercialFunnelSummary(env, telemetrySummary, paymentSummary)
   }
 }
 
+
+const ARCHIVE_STREAM_LABELS = [
+  ["fmcsa_motus_events", "MOTUS"],
+  ["fmcsa_bmc35_pending", "BMC-35"],
+  ["sec_form_d", "SEC Form D"],
+  ["usaspending_awards_250k_25m", "Federal awards"],
+];
+function archiveCoverageBlock(cursors, streams = ARCHIVE_STREAM_LABELS.map(([id]) => id)) {
+  const labels = ARCHIVE_STREAM_LABELS.filter(([id]) => streams.includes(id)).map(([stream, label]) => {
+    const status = cursors.find(c => c.stream === stream)?.status;
+    const detail = status === "complete" ? "tracked window reported complete"
+      : status === "draining" ? "acquisition incomplete"
+      : status === "ok" ? "bounded acquisition reported OK"
+      : status ? "coverage requires verification" : "status unknown";
+    return esc(label + ": " + detail);
+  });
+  return "<div class='c' style='margin-bottom:16px'><strong>Current archive coverage</strong><p class='m'>"+labels.join(" · ")+"</p><p class='m'>Purchases include available archived records within the selected scope, not unavailable upstream data. <a href='/api/control-plane'>Check coverage and source windows before ordering.</a></p></div>";
+}
+async function directArchiveCoverage(env, streams) {
+  // Read only the tiny status index, not all traffic/payment/harvest summaries.
+  let cursors = [];
+  try {
+    cursors = (await env.DB.prepare("SELECT stream,status FROM ingestion_cursors ORDER BY stream").all()).results || [];
+  } catch { /* An unavailable cursor is unknown coverage, not complete. */ }
+  return archiveCoverageBlock(cursors, streams);
+}
+async function archivedDotPurchase(env, dot) {
+  // A live lookup is not necessarily represented in the historical SKU.
+  // Match the same normalized numeric key as the USDOT-prefixed dossier lookup.
+  try {
+    const row = await env.DB.prepare("SELECT (EXISTS(SELECT 1 FROM motus_events WHERE CAST(usdot_number AS INTEGER)=?) OR EXISTS(SELECT 1 FROM motus_pending_cancellations WHERE CAST(usdot_number AS INTEGER)=?)) AS matched").bind(Number(dot), Number(dot)).first();
+    if (row?.matched) return "<div class='m'>Archived match: <strong>USDOT "+esc(Number(dot))+"</strong>. Enter this exact reference at checkout.</div><a class='btn' href='"+PAY.dossier_15+"'>Buy Instant Dossier &rarr;</a>";
+    return "<div class='m'>No matching archived records for this USDOT. The live lookup alone does not make the $15 archived dossier available.</div>";
+  } catch {
+    return "<div class='m'>Archive match could not be verified. Do not order an archived dossier until coverage is confirmed.</div>";
+  }
+}
 async function getStats(env) {
   const [m, f, ms, ma, bmc, aw, pay, curs, runs, tel] = await Promise.all([
     env.DB.prepare("SELECT count(*) AS c, max(event_date) AS d FROM motus_events").first(),
@@ -1418,15 +1455,16 @@ export default {
       if (!d || !d.found) return htmlR(page("USDOT "+dot+" Not Found","FMCSA MOTUS Lookup","<div class='c'><h1>USDOT "+esc(dot)+" Not Found</h1><a class='btn' href='/motus'>Search Another USDOT</a></div>","motus"), 404);
       const c = d.census || {}, nm = c.legal_name || d.authorities?.[0]?.legal_name || ("USDOT " + dot);
       const body = "<span class='p o'>LIVE POST-L&amp;I FMCSA MOTUS LOOKUP</span><h1>"+esc(nm)+" — USDOT "+esc(dot)+"</h1><p class='lead'>Live US DOT MOTUS authority, fleet census, active BIPD insurance, and 30-day involuntary suspension notices.</p>"
+        + await directArchiveCoverage(env, ["fmcsa_motus_events","fmcsa_bmc35_pending"])
         + "<div class='g'><div class='c'><div class='m'>Location</div><div class='k' style='font-size:19px'>"+esc([c.phy_city,c.phy_state,c.phy_zip].filter(Boolean).join(", ")||"N/A")+"</div><div class='m'>"+esc(c.classdef||"")+"</div></div>"
         + "<div class='c'><div class='m'>Fleet &amp; Drivers</div><div class='k'>"+esc(c.power_units??"—")+" trucks</div><div class='m'>"+esc(c.total_drivers??"—")+" drivers · Est. "+esc(fmtD(c.add_date)||"—")+"</div></div>"
         + "<div class='c'><div class='m'>Suspension Notices</div><div class='k'>"+d.pending_or_recent_suspensions.length+"</div><div class='m'>"+(d.pending_or_recent_suspensions[0]?"Effective "+esc(fmtD(d.pending_or_recent_suspensions[0].order1_effective_date)):"None active")+"</div></div>"
-        + "<div class='c'><div class='m'>Instant Verified Dossier</div><div class='k'>$15</div><a class='btn' href='"+PAY.dossier_15+"'>Buy Instant Dossier &rarr;</a></div></div>"
+        + "<div class='c'><div class='m'>Archived Federal Dossier</div><div class='k'>$15</div>"+await archivedDotPurchase(env,dot)+"</div></div>"
         + "<h2>Suspension / Revocation Notices</h2><div class='sc'><table><thead><tr><th>Docket</th><th>Notice</th><th>Served</th><th>Cutoff</th></tr></thead><tbody>"
         + (d.pending_or_recent_suspensions.length ? d.pending_or_recent_suspensions.map(r=>"<tr><td><code>"+esc(r.docket_number||"—")+"</code></td><td><span class='p d'>"+esc(r.order1_type_desc||"Suspension")+"</span></td><td>"+esc(fmtD(r.order1_serve_date))+"</td><td><strong>"+esc(fmtD(r.order1_effective_date))+"</strong></td></tr>").join("") : "<tr><td colspan='4' class='m'>No active suspension notices.</td></tr>")
         + "</tbody></table></div><h2>Insurance History &amp; Pending Cancellations (Motus InsHist)</h2><div class='sc'><table><thead><tr><th>Form</th><th>Insurer</th><th>Policy</th><th>Limit</th><th>Effective</th><th>Cancel Eff.</th></tr></thead><tbody>"
         + (d.insurance_history.length ? d.insurance_history.map(i=>"<tr><td><code>"+esc(i.ins_form_code||"—")+"</code></td><td>"+esc(i.insurance_company_name||"—")+"</td><td><code>"+esc(i.policy_no||"—")+"</code></td><td>"+(i.max_cov_amount?"$"+Number(i.max_cov_amount).toLocaleString():"—")+"</td><td>"+esc(fmtD(i.effective_date))+"</td><td>"+esc(fmtD(i.cancl_effective_date)||"—")+"</td></tr>").join("") : "<tr><td colspan='6' class='m'>No historical records returned.</td></tr>")
-        + "</tbody></table></div><div class='c' style='margin-top:18px'><strong>Need all 50 states daily?</strong> <a class='btn' style='margin-left:10px' href='"+PAY.motus_79mo+"'>Subscribe — $79/mo (Instant Checkout)</a> <a class='btn s' style='margin-left:8px' href='"+PAY.backfill_49+"'>One-Time Extract — $49</a></div>";
+        + "</tbody></table></div><div class='c' style='margin-top:18px'><strong>Need the archived nationwide feed?</strong> <a class='btn' style='margin-left:10px' href='"+PAY.motus_79mo+"'>Subscribe — $79/mo (Instant Checkout)</a> <a class='btn s' style='margin-left:8px' href='"+PAY.backfill_49+"'>One-Time Extract — $49</a></div>";
       return htmlR(page(nm+" (USDOT "+dot+") — FMCSA MOTUS Lookup","Live post-L&I FMCSA MOTUS insurance and suspension status for "+nm, body, "motus"));
     }
 
@@ -1440,7 +1478,8 @@ export default {
         env.DB.prepare("SELECT * FROM motus_pending_cancellations " + (/^[A-Z]{2}$/.test(st)?"WHERE phy_state=? ":"") + "ORDER BY cancl_effective_date ASC, COALESCE(power_units,0) DESC LIMIT 25").bind(...(/^[A-Z]{2}$/.test(st)?[st]:[])).all()
       ]);
       const body = "<span class='p w'>POST-L&amp;I FMCSA MOTUS FEED</span><h1>FMCSA MOTUS Suspensions, Pending BMC-35 Cancellations &amp; New Authorities</h1><p class='lead'>Archived official US DOT MOTUS datasets joined with fleet size, hazmat flag, carrier age, and incumbent insurer. Instant Stripe checkout &amp; self-serve CSV/JSON fulfillment.</p>"
-        + "<div class='c'><form class='in' method='GET' action='/motus'><input name='dot' placeholder='Lookup any USDOT (e.g. 2792286)' pattern='[0-9]+' required><button class='btn' type='submit'>Live Lookup</button><a class='btn' style='margin-left:auto' href='"+PAY.motus_79mo+"'>Subscribe All 50 States — $79/mo</a><a class='btn s' href='"+PAY.backfill_49+"'>Scoped Extract — $49</a></form>" + scopedBackfillNotice("motus")
+        + await directArchiveCoverage(env, ["fmcsa_motus_events","fmcsa_bmc35_pending"])
+        + "<div class='c'><form class='in' method='GET' action='/motus'><input name='dot' placeholder='Lookup any USDOT (e.g. 2792286)' pattern='[0-9]+' required><button class='btn' type='submit'>Live Lookup</button><a class='btn' style='margin-left:auto' href='"+PAY.motus_79mo+"'>Subscribe Archived Feed — $79/mo</a><a class='btn s' href='"+PAY.backfill_49+"'>Scoped Extract — $49</a></form>" + scopedBackfillNotice("motus")
         + "<form class='in' method='GET' action='/motus'><input name='state' placeholder='State (e.g. TX)' value='"+esc(st)+"' maxlength='2' style='width:120px'><select name='type'><option value=''>All Events</option><option value='suspension_notice' "+(tp==="suspension_notice"?"selected":"")+">30-Day Suspension Notices</option><option value='new_authority' "+(tp==="new_authority"?"selected":"")+">New Active Authorities</option></select><button class='btn s' type='submit'>Filter</button><a class='btn s' href='/api/motus/sample.csv'>Sample MOTUS CSV</a><a class='btn s' href='/api/bmc35/sample.csv'>Sample BMC-35 CSV</a></form></div>"
         + "<h2>Upcoming Pending BMC-35 Insurance Cancellations ("+bmc.results.length+" shown)</h2><div class='sc'><table><thead><tr><th>Cancel Eff.</th><th>USDOT / MC</th><th>Carrier &amp; State</th><th>Fleet</th><th>Incumbent Insurer</th><th>Coverage</th></tr></thead><tbody>"
         + bmc.results.map(r=>"<tr><td><span class='p d'>"+esc(r.cancl_effective_date)+"</span></td><td><a href='/dot/"+esc(r.usdot_number)+"'><strong>"+esc(r.usdot_number)+"</strong></a> <span class='m'>"+esc(r.docket_number||"")+"</span></td><td><strong>"+esc(r.legal_name||"Pending Census")+"</strong> <span class='m'>"+esc([r.phy_city,r.phy_state].filter(Boolean).join(", "))+"</span></td><td>"+(r.power_units!=null?esc(r.power_units)+" trucks":"—")+"</td><td>"+esc(r.insurance_company_name||"—")+"</td><td>"+(r.max_cov_amount?"$"+Number(r.max_cov_amount).toLocaleString():"—")+"</td></tr>").join("")
@@ -1455,8 +1494,9 @@ export default {
       const c=[], v=[]; if(st){c.push("UPPER(state) LIKE UPPER(?)");v.push("%"+st+"%");} if(ind){c.push("UPPER(industry_group) LIKE UPPER(?)");v.push("%"+ind+"%");}
       const rows = (await env.DB.prepare("SELECT * FROM form_d_filings " + (c.length?"WHERE "+c.join(" AND "):"") + " ORDER BY file_date DESC, COALESCE(total_offering_usd,0) DESC LIMIT 60").bind(...v).all()).results;
       const body = "<span class='p o'>XML-PARSED SEC EDGAR FORM D FEED</span><h1>SEC Form D Daily Private Capital Offerings</h1><p class='lead'>Archived SEC EDGAR Form D &amp; D/A records directly from primary_doc.xml with instant self-serve Stripe checkout and CSV/JSON downloads.</p>"
+        + await directArchiveCoverage(env, ["sec_form_d"])
         + "<div class='c'><form class='in' method='GET' action='/form-d'><input name='state' placeholder='State (e.g. TEXAS)' value='"+esc(st)+"'><input name='industry' placeholder='Industry (e.g. Technology)' value='"+esc(ind)+"'><button class='btn s' type='submit'>Filter</button><a class='btn s' href='/api/form-d/sample.csv'>Free Sample CSV</a><a class='btn' style='margin-left:auto' href='"+PAY.formd_99mo+"'>Subscribe Daily Feed — $99/mo</a><a class='btn s' href='"+PAY.backfill_49+"'>Scoped Extract — $49</a></form>" + scopedBackfillNotice("formd") + "</div>"
-        + "<h2>Latest Archived Form D Filings ("+rows.length+" shown)</h2><div class='sc'><table><thead><tr><th>Filed</th><th>Form</th><th>Issuer &amp; Location</th><th>Industry</th><th>Offering</th><th>Sold</th><th>Lead Officer / GP</th><th>XML</th></tr></thead><tbody>"
+        + "<h2>Latest Archived Form D Filings ("+rows.length+" shown)</h2><p class='m'>Amounts are issuer-reported per filing. Form D/A amendments may repeat earlier amounts; do not add them as new capital raised.</p><div class='sc'><table><thead><tr><th>Filed</th><th>Form</th><th>Issuer &amp; Location</th><th>Industry</th><th>Reported offering</th><th>Reported sold</th><th>Lead Officer / GP</th><th>XML</th></tr></thead><tbody>"
         + rows.map(r=>"<tr><td>"+esc(r.file_date)+"</td><td><span class='p'>"+esc(r.form_type)+"</span></td><td><strong>"+esc(r.entity_name)+"</strong><br><span class='m'>"+esc([r.city,r.state].filter(Boolean).join(", "))+" · CIK "+esc(r.cik)+"</span></td><td>"+esc(r.industry_group||"—")+"</td><td><strong>"+esc(fmtUsd(r.total_offering_usd))+"</strong></td><td>"+esc(fmtUsd(r.total_sold_usd))+"</td><td>"+esc(r.lead_related_person||"—")+"</td><td><a href='"+esc(r.edgar_url)+"' target='_blank' rel='noopener'>SEC</a></td></tr>").join("")
         + "</tbody></table></div>";
       return htmlR(page("SEC Form D Daily Feed — DWS Public Signals","Archived XML-parsed SEC EDGAR Form D private offerings.",body,"formd"));
@@ -1465,6 +1505,7 @@ export default {
     if (p === "/awards") {
       const rows = (await env.DB.prepare("SELECT * FROM federal_awards ORDER BY start_date DESC, award_amount_usd DESC LIMIT 60").all()).results;
       const body = "<span class='p o'>NEW COMMERCIAL FEDERAL PRIME AWARDS ($250K–$25M)</span><h1>USAspending.gov Commercial Prime Contract Awards</h1><p class='lead'>Newly awarded SMB and mid-market federal prime contracts triggering immediate spend on performance/surety bonds, commercial insurance, DCAA accounting, subcontractor staffing, and contract financing.</p>"
+        + await directArchiveCoverage(env, ["usaspending_awards_250k_25m"])
         + "<div style='margin-bottom:16px'><a class='btn' href='"+PAY.backfill_49+"'>Scoped Awards Extract — $49</a> <a class='btn s' style='margin-left:8px' href='/api/awards/sample.csv'>Free Sample CSV</a>" + scopedBackfillNotice("awards") + "</div>"
         + "<div class='sc'><table><thead><tr><th>Start Date</th><th>Recipient</th><th>State</th><th>Amount</th><th>Agency</th><th>NAICS</th><th>Scope</th></tr></thead><tbody>"
         + rows.map(r=>"<tr><td>"+esc(r.start_date)+"</td><td><strong>"+esc(r.recipient_name)+"</strong><br><span class='m'><code>"+esc(r.award_id)+"</code></span></td><td>"+esc(r.state_code||"—")+"</td><td><strong>"+esc(fmtUsd(r.award_amount_usd))+"</strong></td><td>"+esc(r.awarding_agency||"—")+"</td><td><code>"+esc(r.naics_code||"—")+"</code></td><td class='m'>"+esc(String(r.description||"").slice(0,110))+"</td></tr>").join("")
@@ -1473,7 +1514,8 @@ export default {
     }
 
     if (p === "/participation") {
-      const body = "<span class='p o'>EVENT &rarr; EXPENDITURE &rarr; ENTITLEMENT ARCHITECTURE</span><h1>Economic Participation Graph</h1><p class='lead'>Every federal public-record stream we archive corresponds to a mandatory, time-sensitive commercial expenditure that happens regardless of our software.</p>"
+      const body = "<span class='p o'>EVENT &rarr; EXPENDITURE &rarr; ENTITLEMENT ARCHITECTURE</span><h1>Economic Participation Graph</h1><p class='lead'>Public commercial events can point to existing spending needs. A filing or award is not proof that a recipient will purchase a particular service; the examples below describe potential opportunities, not guaranteed transactions or commissions.</p>"
+        + await directArchiveCoverage(env)
         + "<div class='sc'><table><thead><tr><th>Observed Event</th><th>Economic Need</th><th>Existing Spend</th><th>Primary Buyer / Intermediary</th><th>Instant Monetization</th><th>Contractual Rights Target</th></tr></thead><tbody>"
         + "<tr><td><strong>FMCSA BMC-35 Pending Cancellation / 30-Day Suspension</strong></td><td>Legally cannot haul without $750k–$5M BIPD policy</td><td>$12k–$120k/yr trucking policy ($1.5k–$15k broker commission)</td><td>Trucking insurance producers, commercial auto MGAs</td><td><a href='"+PAY.motus_79mo+"'>$79/mo Daily Feed</a> · <a href='"+PAY.dossier_15+"'>$15 Dossier</a></td><td>MGA / commercial auto lead &amp; agency referral agreements</td></tr>"
         + "<tr><td><strong>FMCSA Newly Granted MC/USDOT Authority</strong></td><td>Working-capital cashflow, fuel cards, ELD, cargo coverage</td><td>1.5%–4% freight factoring fees + ELD/fuel spend</td><td>Freight factoring desks (OTR, RTS, Triumph, Apex)</td><td><a href='"+PAY.motus_79mo+"'>$79/mo Daily Feed</a> · <a href='"+PAY.backfill_49+"'>$49 Extract</a></td><td>Factoring referral residuals ($250–$1,000+ or recurring fee share)</td></tr>"
@@ -1505,25 +1547,12 @@ export default {
         env.DB.prepare("SELECT * FROM motus_events WHERE event_type='suspension_notice' ORDER BY event_date DESC, COALESCE(power_units,0) DESC LIMIT 8").all(),
         env.DB.prepare("SELECT * FROM form_d_filings ORDER BY file_date DESC, COALESCE(total_offering_usd,0) DESC LIMIT 8").all()
       ]);
-      const coverageLabels = [
-        ["fmcsa_motus_events", "MOTUS"],
-        ["fmcsa_bmc35_pending", "BMC-35"],
-        ["sec_form_d", "SEC Form D"],
-        ["usaspending_awards_250k_25m", "Federal awards"],
-      ].map(([stream, label]) => {
-        const status = st.cursors.find(c => c.stream === stream)?.status;
-        const detail = status === "complete" ? "tracked window reported complete"
-          : status === "draining" ? "acquisition incomplete"
-          : status === "ok" ? "bounded acquisition reported OK"
-          : status ? "coverage requires verification" : "status unknown";
-        return esc(label + ": " + detail);
-      });
       const body = "<span class='p o'>LONGITUDINAL PUBLIC-RECORD ARCHIVE · INSTANT STRIPE CHECKOUT &amp; FULFILLMENT</span><h1>Perishable Federal Commercial Events — Captured Over Time, Delivered Instantly</h1><p class='lead'>Official US DOT FMCSA MOTUS (suspensions, pending BMC-35 cancellations &amp; new authorities), US SEC EDGAR Form D private offerings, and USAspending commercial prime awards — continuously acquired with SHA-256 provenance receipts and instant post-checkout download of available archived records.</p>"
         + "<div class='g'><div class='c'><div class='m'>FMCSA MOTUS Events</div><div class='k'>"+st.motus_total.toLocaleString()+"</div><div class='m'>"+st.motus_susp+" suspensions · "+st.motus_auth+" new auths</div></div>"
         + "<div class='c'><div class='m'>Pending BMC-35 Cancellations</div><div class='k'>"+st.bmc35_pending.toLocaleString()+"</div><div class='m'>30-day pre-suspension X-dates</div></div>"
         + "<div class='c'><div class='m'>SEC Form D Filings</div><div class='k'>"+st.formd_total.toLocaleString()+"</div><div class='m'>"+esc(fmtUsd(st.formd_usd))+" sum of reported offering amounts (includes amendments; not capital raised)</div></div>"
         + "<div class='c'><div class='m'>Federal Prime Awards</div><div class='k'>"+st.awards_total.toLocaleString()+"</div><div class='m'>"+esc(fmtUsd(st.awards_usd))+" ($250k–$25M band)</div></div></div>"
-        + "<div class='c' style='margin-bottom:16px'><strong>Current archive coverage</strong><p class='m'>"+coverageLabels.join(" · ")+"</p><p class='m'>Purchases include available archived records within the selected scope, not unavailable upstream data. <a href='/api/control-plane'>Check coverage and source windows before ordering.</a></p></div>"
+        + archiveCoverageBlock(st.cursors)
         + "<h2>Instant Checkout Deliverables (Stripe Live &rarr; Immediate Self-Serve Download)</h2><div class='g'>"
         + "<div class='c'><span class='p o'>INSTANT MICRO-DOSSIER</span><h3>Single-Entity Federal Dossier</h3><div class='k'>$15<span class='m'> one-time</span></div><p class='m'>Archived post-L&amp;I FMCSA MOTUS compliance/insurance dossier for 1 USDOT carrier OR 1 SEC Form D issuer, SHA-256 receipted, instant download.</p><a class='btn' href='"+PAY.dossier_15+"'>Buy Now — $15</a></div>"
         + "<div class='c'><span class='p w'>ONE-TIME SCOPED BACKFILL</span><h3>Custom Filtered Extract</h3><div class='k'>$49<span class='m'> one-time</span></div><p class='m'>Scoped CSV+JSON historical extract (up to 5,000 rows) for one selected stream (<code>motus</code>, <code>bmc35</code>, <code>formd</code>, or <code>awards</code>). Enter scope at checkout, e.g. <code>stream=motus state=TX 2026-12-01..2026-12-24</code>.</p><a class='btn' href='"+PAY.backfill_49+"'>Buy Now — $49</a></div>"
@@ -1532,7 +1561,7 @@ export default {
         + "<div class='c' style='margin-bottom:20px'><strong>Instant Free Live USDOT Lookup (Replaces Retired li-public.fmcsa.dot.gov):</strong><form class='in' method='GET' action='/motus'><input name='dot' placeholder='Enter any USDOT # (e.g. 2792286)' pattern='[0-9]+' required><button class='btn' type='submit'>Lookup Carrier</button><a class='btn s' href='/mcp'>MCP Endpoint</a><a class='btn s' href='/api/control-plane'>Control Plane JSON</a></form></div>"
         + "<h2>Recent FMCSA 30-Day Suspension Notices (<a href='/motus'>Full Feed &amp; BMC-35 &rarr;</a>)</h2><div class='sc'><table><thead><tr><th>Served</th><th>USDOT / MC</th><th>Carrier &amp; State</th><th>Fleet</th><th>Incumbent Insurer</th><th>Cutoff</th></tr></thead><tbody>"
         + (topM.results||[]).map(r=>"<tr><td>"+esc(r.event_date)+"</td><td><a href='/dot/"+esc(r.usdot_number)+"'><strong>"+esc(r.usdot_number)+"</strong></a> <span class='m'>"+esc(r.docket_number||"")+"</span></td><td><strong>"+esc(r.legal_name||"Pending Census")+"</strong> <span class='m'>"+esc([r.phy_city,r.phy_state].filter(Boolean).join(", "))+"</span></td><td>"+(r.power_units!=null?esc(r.power_units)+" trucks":"—")+"</td><td>"+esc(r.incumbent_insurer||"—")+"</td><td><span class='p d'>"+esc(r.effective_date||"—")+"</span></td></tr>").join("")
-        + "</tbody></table></div><h2>Recent SEC Form D Private Offerings (<a href='/form-d'>All &rarr;</a>)</h2><div class='sc'><table><thead><tr><th>Filed</th><th>Issuer</th><th>State</th><th>Industry</th><th>Offering</th><th>Lead Officer / GP</th></tr></thead><tbody>"
+        + "</tbody></table></div><h2>Recent SEC Form D Private Offerings (<a href='/form-d'>All &rarr;</a>)</h2><div class='sc'><table><thead><tr><th>Filed</th><th>Issuer</th><th>State</th><th>Industry</th><th>Reported offering</th><th>Lead Officer / GP</th></tr></thead><tbody>"
         + (topF.results||[]).map(r=>"<tr><td>"+esc(r.file_date)+"</td><td><strong>"+esc(r.entity_name)+"</strong></td><td>"+esc(r.state||"—")+"</td><td>"+esc(r.industry_group||"—")+"</td><td><strong>"+esc(fmtUsd(r.total_offering_usd))+"</strong></td><td>"+esc(r.lead_related_person||"—")+"</td></tr>").join("")
         + "</tbody></table></div>";
       return htmlR(page("DWS Public Signals (EstCheck) — FMCSA MOTUS, SEC Form D & Federal Awards","Continuously archived FMCSA MOTUS insurance cancellations, SEC Form D private offerings, and USAspending prime contract awards with disclosed coverage and instant Stripe checkout.",body,"home"));
