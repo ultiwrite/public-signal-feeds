@@ -1,3 +1,4 @@
+import { isMonthlyFeed, verifyPaidFeed } from "./paidFeedEntitlement.js";
 // DWS Public Signals v2.3 — Complete Longitudinal Event Engine, Indexed Historical Search API, Overhauled MCP Apps UI, Telemetry, Stripe Fulfillment & Control Plane
 import {
   SEARCH_SCHEMA_VERSION,
@@ -1224,6 +1225,8 @@ export default {
         return waitView;
       }
       if(rec.payment_status!=="paid"||!SKUS.has(rec.product_sku)||rec.refunded_cents>0) return jsonR({error:"order_unavailable"},403,{"cache-control":"private, no-store"});
+      const entitlement = await verifyPaidFeed(rec, env);
+      if (!entitlement.ok) return jsonR({ok:false,error:entitlement.error},entitlement.status,{"cache-control":"private, no-store","referrer-policy":"no-referrer"});
       const tok = encodeURIComponent(rec.fulfillment_token);
       if(rec.product_sku==="single_entity_dossier_15"){
         const view=htmlR(page("Your archived dossier","Single entity export","<h1>Your archived dossier</h1><p>"+esc((rec.custom_input||"").replace(/^entity_target=/,""))+"</p><a class='btn' href='/fulfill/download?token="+tok+"&amp;format=csv'>Download CSV</a> <a class='btn' href='/fulfill/download?token="+tok+"&amp;format=json'>Download JSON</a>"));
@@ -1246,7 +1249,7 @@ export default {
         "<a class='btn' href='/fulfill/download?token="+tok+"&amp;stream="+name+"&amp;format=csv'>Download "+esc(PAID_FEED_LABELS[name])+" CSV</a> " +
         "<a class='btn s' href='/fulfill/download?token="+tok+"&amp;stream="+name+"&amp;format=json'>JSON</a>"
       ).join(" ");
-      const view = htmlR(page("Instant Verified Download — DWS Public Signals","Verified paid fulfillment","<div class='c'><span class='p o'>PAYMENT VERIFIED · SCOPED FEED</span><h1>Order Confirmed: "+esc(rec.product_sku)+"</h1><p>Amount captured: <strong>$"+(rec.amount_cents/100).toFixed(2)+" USD</strong> · Purchased streams: <code>"+esc(allowedStreams.join(", "))+"</code></p><div style='margin-top:16px;display:flex;flex-wrap:wrap;gap:10px'>"+buttons+"</div><p class='m' style='margin-top:14px'>Downloads contain the latest available archived records for your purchased streams, up to 5,000 rows per feed (2,000 for awards). Check archive coverage; a missing or failed export does not count as delivery. Bookmark this private fulfillment URL.</p></div>"));
+      const view = htmlR(page("Instant Verified Download — DWS Public Signals","Verified paid fulfillment","<div class='c'><span class='p o'>PAYMENT VERIFIED · SCOPED FEED</span><h1>Order Confirmed: "+esc(rec.product_sku)+"</h1><p>Amount captured: <strong>$"+(rec.amount_cents/100).toFixed(2)+" USD</strong> · Purchased streams: <code>"+esc(allowedStreams.join(", "))+"</code></p><div style='margin-top:16px;display:flex;flex-wrap:wrap;gap:10px'>"+buttons+"</div><p class='m' style='margin-top:14px'>Downloads contain the latest available archived records for your purchased streams, up to 5,000 rows per feed (2,000 for awards). Check archive coverage; a missing or failed export does not count as delivery. "+(entitlement.paidThrough ? "Current paid period ends <strong>"+esc(entitlement.paidThrough)+"</strong> (UTC); renewal is verified again at download. " : "")+"Bookmark this private fulfillment URL.</p></div>"));
       view.headers.set("cache-control", "private, no-store");
       view.headers.set("referrer-policy", "no-referrer");
       return view;
@@ -1271,6 +1274,10 @@ export default {
       const privateHeaders = { "cache-control": "private, no-store", "referrer-policy": "no-referrer" };
       if (!allowedStreams.includes(stream)) return jsonR({ ok:false, error:"stream_not_purchased" }, 403, privateHeaders);
       if (fmt !== "csv" && fmt !== "json") return jsonR({ ok:false, error:"unsupported_format" }, 400, privateHeaders);
+      if (isMonthlyFeed(rec.product_sku)) {
+        const entitlement = await verifyPaidFeed(rec,env);
+        if(!entitlement.ok) return jsonR({ok:false,error:entitlement.error},entitlement.status,privateHeaders);
+      }
       let rows = [];
       try {
         if (stream === "bmc35") rows = (await env.DB.prepare("SELECT * FROM motus_pending_cancellations ORDER BY cancl_effective_date ASC, COALESCE(power_units,0) DESC LIMIT 5000").all()).results;

@@ -1,8 +1,56 @@
-import { describe, it } from "node:test";
+import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import crypto from "node:crypto";
 import worker from "../src/index.js";
+
+// Synthetic Stripe responses only; no live provider requests.
+let stripeState, priorFetch, stripeCalls;
+beforeEach(()=>{
+  stripeState="paid"; stripeCalls=0; priorFetch=globalThis.fetch;
+  globalThis.fetch=async (raw,opts)=>{
+    const u=new URL(raw);
+    if(u.origin!=="https://api.stripe.com") return priorFetch(raw,opts);
+    stripeCalls++;
+    assert.equal(opts.method,"GET"); assert.equal(opts.redirect,"error");
+    assert.equal(opts.headers["Stripe-Version"],"2025-06-30.basil");
+    if(stripeState==="unavailable") return new Response("",{status:503});
+    const start=Math.floor(Date.now()/1000)-86400,end=start+30*86400;
+    const key=u.pathname.split("/").at(-1);
+    const uid=u.pathname.includes("checkout/sessions")?key.replace(/^cs_live_/,""):key.replace(/^(?:sub_|pi_)/,"");
+    const anchor=u.pathname.endsWith("/invoice_payments")?u.searchParams.get("invoice").replace(/^in_/,""):uid;
+    const isFormd=/formd|empty|repeat/.test(anchor),cents=isFormd?9900:7900;
+    const sku=isFormd?"formd_daily_feed_99mo":"motus_daily_feed_79mo";
+    const link=isFormd?"plink_1UnpCNJ19ihkTI27maNqLaby":"plink_1UnpCNJ19ihkTI27eh118hjt";
+    const price=isFormd?"price_1UnpBaJ19ihkTI27ShSlUQG1":"price_1UnpBaJ19ihkTI27VrImXHr8";
+    const customer="cus_fixture_"+anchor, sub="sub_"+anchor,inv="in_"+anchor, item="si_"+anchor,pi="pi_"+anchor;
+    const list=x=>({data:[x],has_more:false});
+    let result;
+    if(u.pathname.includes("/checkout/sessions/")){
+      result={id:key,livemode:true,status:"complete",payment_status:"paid",mode:"subscription",payment_link:link,
+        metadata:{offer:sku,product_family:"dws_public_signals"},amount_total:cents,currency:"usd",customer,subscription:sub};
+      if(stripeState==="wrong_link") result.payment_link="plink_other";
+    } else if(u.pathname.includes("/subscriptions/")){
+      const currentEnd=stripeState==="expired"?start:end;
+      result={id:sub,livemode:true,customer,status:stripeState==="canceled"?"canceled":"active",cancel_at_period_end:stripeState==="cancel_at_end",
+        items:list({id:item,quantity:1,price:{id:price,currency:"usd",unit_amount:cents,recurring:{interval:"month",interval_count:1}},current_period_start:start,current_period_end:currentEnd}),
+        latest_invoice:{id:inv,livemode:true,customer,parent:{subscription_details:{subscription:sub}},status:stripeState==="unpaid"?"open":"paid",
+          currency:"usd",amount_paid:cents,amount_remaining:0,total:cents,billing_reason:"subscription_cycle",
+          lines:list({pricing:{price_details:{price}},currency:"usd",quantity:1,amount:cents,period:{start,end},parent:{subscription_item_details:{subscription:sub,subscription_item:item,proration:false}}})}};
+      if(stripeState==="wrong_price") result.items.data[0].price.id="price_other";
+      if(stripeState==="wrong_period") result.latest_invoice.lines.data[0].period.end=end+1;
+    } else if(u.pathname.endsWith("/invoice_payments")){
+      result=list({livemode:true,invoice:inv,status:"paid",amount_paid:cents,currency:"usd",payment:{type:"payment_intent",payment_intent:pi}});
+      if(stripeState==="other_invoice") result.data[0].invoice="in_other";
+    } else if(u.pathname.includes("/payment_intents/")){
+      result={id:pi,livemode:true,customer,status:"succeeded",currency:"usd",amount_received:cents,
+        latest_charge:{id:"ch_"+anchor,livemode:true,payment_intent:pi,paid:true,captured:true,currency:"usd",amount:cents,
+          amount_refunded:stripeState==="refunded"?100:0,refunded:false,disputed:stripeState==="disputed"}};
+    } else throw Error("unexpected Stripe fixture path");
+    return Response.json(result);
+  };
+});
+afterEach(()=>{globalThis.fetch=priorFetch;});
 
 function createTestEnv() {
   const db = new DatabaseSync(":memory:");
@@ -168,6 +216,7 @@ function createTestEnv() {
 
   const env = {
     STRIPE_WEBHOOK_SECRET: "whsec_test_integritas_secret_12345",
+    STRIPE_FEED_READ_KEY: "rk_"+"live_fixture_only",
     DB: {
       prepare(sql) {
         const stmt = db.prepare(sql);
@@ -377,11 +426,11 @@ describe("Public-signal-feeds commercial fulfillment, dispute revocation & agent
     const { db, env } = createTestEnv();
     db.exec(`
       INSERT INTO realized_payments VALUES (
-        'cs_sub_1','evt_sub_1','pi_sub_1','motus_daily_feed_79mo',7900,'usd','paid',
+        'cs_live_sub_1','evt_sub_1','pi_sub_1','motus_daily_feed_79mo',7900,'usd','paid',
         'sub@example.com',NULL,'tok_sub_1',NULL,0,'2026-12-24T00:00:00Z'
       );
     `);
-    const pageResp = await worker.fetch(new Request("https://signals.estcheck.com/fulfill?session_id=cs_sub_1"), env);
+    const pageResp = await worker.fetch(new Request("https://signals.estcheck.com/fulfill?session_id=cs_live_sub_1"), env);
     assert.equal(pageResp.status, 200);
     assert.equal(pageResp.headers.get("cache-control"), "private, no-store");
     assert.equal(pageResp.headers.get("referrer-policy"), "no-referrer");
@@ -447,7 +496,7 @@ describe("Public-signal-feeds commercial fulfillment, dispute revocation & agent
 describe("Purchased recurring feed scope and truthful delivery", () => {
   function paidFeed(db, sku, token) {
     db.prepare("INSERT INTO realized_payments VALUES (?,?,?,?,?,?,?,?,?,?,NULL,0,?)")
-      .run("cs_"+token,"evt_"+token,"pi_"+token,sku,sku==="motus_daily_feed_79mo"?7900:9900,
+      .run("cs_live_"+token,"evt_"+token,"pi_"+token,sku,sku==="motus_daily_feed_79mo"?7900:9900,
         "usd","paid",null,null,token,"2026-12-24T00:00:00Z");
   }
   function delivery(db,token) {
@@ -456,7 +505,7 @@ describe("Purchased recurring feed scope and truthful delivery", () => {
   it("MOTUS page and download refuse non-purchased capital and awards feeds", async () => {
     const {db,env}=createTestEnv();
     paidFeed(db,"motus_daily_feed_79mo","scope_motus");
-    const page=await worker.fetch(new Request("https://signals.estcheck.com/fulfill?session_id=cs_scope_motus"),env);
+    const page=await worker.fetch(new Request("https://signals.estcheck.com/fulfill?session_id=cs_live_scope_motus"),env);
     const html=await page.text();
     assert.match(html,/stream=motus/);
     assert.match(html,/stream=bmc35/);
@@ -474,7 +523,7 @@ describe("Purchased recurring feed scope and truthful delivery", () => {
   it("Form D default resolves to actual purchased SEC feed, not MOTUS", async () => {
     const {db,env}=createTestEnv();
     paidFeed(db,"formd_daily_feed_99mo","scope_formd");
-    const page=await worker.fetch(new Request("https://signals.estcheck.com/fulfill?session_id=cs_scope_formd"),env);
+    const page=await worker.fetch(new Request("https://signals.estcheck.com/fulfill?session_id=cs_live_scope_formd"),env);
     const html=await page.text();
     assert.match(html,/stream=formd/);
     assert.doesNotMatch(html,/stream=motus|stream=bmc35|stream=awards/);
@@ -504,6 +553,33 @@ describe("Purchased recurring feed scope and truthful delivery", () => {
     assert.equal(r.status,503);
     assert.equal(r.headers.get("cache-control"),"private, no-store");
     assert.equal(delivery(db,"scope_empty"),null);
+  });
+  for(const state of ["canceled","expired","unpaid","wrong_link","wrong_price","wrong_period","other_invoice","refunded","disputed","unavailable"]) {
+    it("blocks existing paid token after "+state+" without recording delivery",async()=>{
+      const {db,env}=createTestEnv();
+      paidFeed(db,"formd_daily_feed_99mo","scope_formd");
+      stripeState=state;
+      const page=await worker.fetch(new Request("https://signals.estcheck.com/fulfill?session_id=cs_live_scope_formd"),env);
+      assert.equal(page.status,state==="unavailable"?503:403);
+      const response=await worker.fetch(new Request("https://signals.estcheck.com/fulfill/download?token=scope_formd&format=json"),env);
+      assert.equal(response.status,state==="unavailable"?503:403);
+      assert.equal(response.headers.get("cache-control"),"private, no-store");
+      assert.equal(delivery(db,"scope_formd"),null);
+    });
+  }
+  it("missing verifier fails closed, valid cancellation at period end remains accessible",async()=>{
+    const {db,env}=createTestEnv();
+    paidFeed(db,"formd_daily_feed_99mo","scope_formd");
+    const url="https://signals.estcheck.com/fulfill/download?token=scope_formd&format=json";
+    const key=env.STRIPE_FEED_READ_KEY;delete env.STRIPE_FEED_READ_KEY;
+    assert.equal((await worker.fetch(new Request(url),env)).status,503);
+    assert.equal(stripeCalls,0);assert.equal(delivery(db,"scope_formd"),null);
+    env.STRIPE_FEED_READ_KEY=key; stripeState="cancel_at_end";
+    assert.equal((await worker.fetch(new Request(url),env)).status,200);
+    assert.equal(stripeCalls,4);assert.ok(delivery(db,"scope_formd"));
+    stripeState="canceled";
+    assert.equal((await worker.fetch(new Request(url),env)).status,403);
+    assert.equal(stripeCalls,6);
   });
   it("duplicate successful downloads do not add delivery events", async () => {
     const {db,env}=createTestEnv();
