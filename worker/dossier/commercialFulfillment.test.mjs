@@ -549,3 +549,72 @@ describe("public coverage disclosure before checkout", () => {
     }
   });
 });
+
+describe("direct buyer entry coverage", () => {
+  it("discloses relevant stream status before any paid CTA on every direct feed page", async () => {
+    const {db,env}=createTestEnv();
+    db.exec("INSERT INTO ingestion_cursors (stream,status) VALUES ('sec_form_d','draining'),('fmcsa_motus_events','complete'),('fmcsa_bmc35_pending','draining')");
+    for (const [path,labels,excluded] of [
+      ["/form-d", ["SEC Form D: acquisition incomplete"], ["BMC-35:","Federal awards:"]],
+      ["/motus", ["MOTUS: tracked window reported complete","BMC-35: acquisition incomplete"], ["SEC Form D:"]],
+      ["/awards", ["Federal awards: status unknown"], ["SEC Form D:","BMC-35:"]],
+      ["/participation", ["SEC Form D: acquisition incomplete","Federal awards: status unknown"], []],
+    ]) {
+      const r=await worker.fetch(new Request("https://signals.estcheck.com"+path),env);
+      assert.equal(r.status,200);
+      const html=await r.text(), first=html.indexOf("https://buy.stripe.com/");
+      assert.ok(first>0);
+      const before=html.slice(0,first);
+      assert.match(before,/Current archive coverage/);
+      for (const label of labels) assert.ok(before.includes(label),path+" "+label);
+      for (const label of excluded) assert.ok(!before.includes(label),path+" "+label);
+      assert.match(before,/not unavailable upstream data/);
+      if(path==="/form-d"){
+        assert.match(html,/<th>Reported offering<\/th><th>Reported sold<\/th>/);
+        assert.match(html,/amendments may repeat earlier amounts; do not add them as new capital raised/);
+        assert.match(html,/Subscribe Daily Feed — \$99\/mo/);
+      }
+    }
+  });
+  it("still discloses unknown coverage if the status index cannot be queried", async () => {
+    const {db,env}=createTestEnv();
+    db.exec("DROP TABLE ingestion_cursors");
+    const r=await worker.fetch(new Request("https://signals.estcheck.com/form-d"),env);
+    assert.equal(r.status,200);
+    const html=await r.text();
+    assert.match(html,/SEC Form D: status unknown/);
+    assert.ok(html.indexOf("Current archive coverage")<html.indexOf("https://buy.stripe.com/"));
+  });
+  it("separates a successful live USDOT lookup from the paid archived dossier", async () => {
+    const {db,env}=createTestEnv();
+    const savedFetch=globalThis.fetch;
+    globalThis.fetch=async raw => {
+      const u=new URL(raw);
+      assert.equal(u.hostname,"data.transportation.gov");
+      const dot=u.searchParams.get("$where").match(/'(\d+)'/)[1];
+      return new Response(JSON.stringify(u.pathname.includes("az4n-8mr2")?[{legal_name:"Synthetic Carrier",dot_number:dot}]:[]),{status:200});
+    };
+    try {
+      for(const [dot,hasMatch] of [["001001",true],["9999",false]]) {
+        const r=await worker.fetch(new Request("https://signals.estcheck.com/dot/"+dot),env);
+        assert.equal(r.status,200);
+        const html=await r.text();
+        assert.match(html,/Synthetic Carrier/);
+        assert.ok(html.indexOf("Current archive coverage")<html.indexOf("https://buy.stripe.com/"));
+        if(hasMatch){
+          assert.match(html,/Archived match: <strong>USDOT 1001<\/strong>/);
+          assert.match(html,/Buy Instant Dossier/);
+        }else{
+          assert.match(html,/No matching archived records for this USDOT/);
+          assert.doesNotMatch(html,/Buy Instant Dossier/);
+          assert.doesNotMatch(html,/14A00k2f4g9w47e1Aaak00c/);
+        }
+      }
+      db.exec("DROP TABLE motus_pending_cancellations");
+      const r=await worker.fetch(new Request("https://signals.estcheck.com/dot/1001"),env);
+      const html=await r.text();
+      assert.match(html,/Archive match could not be verified/);
+      assert.doesNotMatch(html,/Buy Instant Dossier/);
+    } finally { globalThis.fetch=savedFetch; }
+  });
+});
