@@ -96,3 +96,5 @@ node cli/dws-signals.mjs status
 
 - `actors/fmcsa-motus-events` (`motus-event-record` @ $0.02/record)
 - `actors/sec-form-d-daily` (`form-d-filing-parsed` @ $0.02/filing)
+
+Current BMC-35 source snapshot, archive membership coverage, and normalization limits are documented in [worker/BMC35_COVERAGE.md](worker/BMC35_COVERAGE.md).

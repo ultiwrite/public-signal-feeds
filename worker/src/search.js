@@ -148,6 +148,7 @@ function buildCoverage({ totalArchiveRecords, earliestDate, latestDate, cursor }
     status = "empty_archive";
   } else if (
     cursorStatus === "draining" ||
+    cursorStatus === "partial" ||
     cursorStatus === "error" ||
     (cursorCoveragePct !== null && cursorCoveragePct < 100)
   ) {
