@@ -1,3 +1,4 @@
+import { projectFormDCursor } from "./formd.js";
 // Indexed historical search endpoints for DWS Public Signals (v2.3.0)
 // Replaces sample-only endpoints with full D1-backed, paginated, temporally filterable,
 // entity-aware search with explicit coverage metadata and honest unavailable/partial states.
@@ -138,6 +139,7 @@ export async function checkSearchRateLimit(req, env, limitPerMinute = RATE_LIMIT
 
 function buildCoverage({ totalArchiveRecords, earliestDate, latestDate, cursor }) {
   const total = Number(totalArchiveRecords || 0);
+  cursor=projectFormDCursor(cursor);
   const cursorStatus = cursor?.status ?? "unknown";
   const cursorCoveragePct =
     cursor?.coverage_pct != null && Number.isFinite(Number(cursor.coverage_pct))
@@ -162,6 +164,7 @@ function buildCoverage({ totalArchiveRecords, earliestDate, latestDate, cursor }
     latestDate: latestDate ?? null,
     cursorStatus,
     cursorCoveragePct,
+    ...(cursor?.stream==="sec_form_d"?{cursorCoverageBasis:cursor.coverage_basis,cursorCoverageOfDiscoveredOnly:cursor.coverage_of_discovered_only,fullWindowCoverageEstablished:cursor.full_window_coverage_established}:{}),
     cursorLastRunUtc: cursor?.last_run_utc ?? null,
     cursorNotes: cursor?.notes ?? null,
     absentDoesNotEstablishClear: true,

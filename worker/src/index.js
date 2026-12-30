@@ -10,9 +10,13 @@ import {
   FORM_D_ROLLING_WINDOW_DAYS,
   SEC_POLITE_DELAY_MS,
   defaultSleep,
-  fetchSecFormDIndex,
+  fetchSecFormDWindow,
+  readBoundedSecText,
+  validateFormDXml,
+  formDArchiveMembership,
+  selectFormDWindowAttempt,
+  projectFormDCursor,
   fetchWithSecRetry,
-  parseFormDPrimaryXml,
 } from "./formd.js";
 import {
   CUSTOM_BACKFILL_SKU,
@@ -34,7 +38,7 @@ import {
 } from "./telemetryConversion.js";
 import { BMC_SNAPSHOT_LIMIT, BMC_MAX_RESPONSE_BYTES, BMC_DB_KEY_LIMIT, authoritativeCount,
   bmcSnapshotOffset, bmcArchiveKey, buildBmcSnapshotPlan, measureBmcSnapshot } from "./bmcCoverage.js";
-const VER = "2.4.2";
+const VER = "2.4.3";
 const SEC_UA = "DWS-Public-Signals/2.0 (dennisl@dwsoffshorepartners.com)";
 const DOT_UA = "DWS-Public-Signals/2.0";
 const INDEXNOW_KEY = "e8c4f19b7a2d4c6e91f0b3a8d5e72c14";
@@ -190,7 +194,7 @@ async function putR2(env, prefix, text) {
 }
 
 async function upsertCursor(env, stream, date, offset, upTotal, ingTotal, failed, status, notes="") {
-  const pct = upTotal > 0 ? Math.min(100, Math.round((ingTotal / upTotal) * 1000) / 10) : 100;
+  const pct = upTotal > 0 ? Math.min(100, Math.round((ingTotal / upTotal) * 1000) / 10) : (status === "complete" || status === "ok" ? 100 : 0);
   await env.DB.prepare(
     "INSERT INTO ingestion_cursors VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(stream) DO UPDATE SET cursor_date=excluded.cursor_date, cursor_offset=excluded.cursor_offset, upstream_total=excluded.upstream_total, ingested_total=excluded.ingested_total, failed_count=excluded.failed_count, coverage_pct=excluded.coverage_pct, last_run_utc=excluded.last_run_utc, status=excluded.status, notes=excluded.notes"
   ).bind(stream, date, offset, upTotal, ingTotal, failed, pct, new Date().toISOString(), status, notes).run();
@@ -323,64 +327,96 @@ async function harvestPendingCancels(env, batchLimit = 240) {
   }
 }
 
-// Stream 2: COMPLETE SEC EDGAR Form D / D-A (unified root_forms=D rolling window + EDGAR Atom fallback + polite XML pacing)
+// Stream 2: closed-day SEC filing indexes, bounded provisional date-specific
+// EFTS, exact accession membership and XML issuer validation.
+async function formDArchiveRows(env, filings) {
+  const rows=[];
+  for(const b of chunk(filings.map(f=>f.adsh),80)){
+    const result=await env.DB.prepare("SELECT accession_no,cik,file_date,form_type FROM form_d_filings WHERE accession_no IN ("+b.map(()=>"?").join(",")+")").bind(...b).all();
+    if(result.success===false||!Array.isArray(result.results))throw new Error("Form D archive membership read failed");
+    rows.push(...result.results);
+  }
+  return rows;
+}
 async function harvestFormDComplete(env, maxNew = 40) {
   const started = new Date().toISOString();
   const runId = "formd-full-" + Date.now() + "-" + Math.random().toString(36).slice(2,6);
   try {
     const startdt = ymdI(FORM_D_ROLLING_WINDOW_DAYS), enddt = ymdI(0);
-    const lookbackDt = ymdI(FORM_D_ROLLING_WINDOW_DAYS + 3);
-    const indexResult = await fetchSecFormDIndex({ startdt, enddt, userAgent: SEC_UA });
+    const indexResult = await fetchSecFormDWindow({ startdt, enddt, userAgent: SEC_UA });
     const filings = indexResult.filings;
-    const ex = new Set(((await env.DB.prepare("SELECT accession_no FROM form_d_filings WHERE file_date >= ?").bind(lookbackDt).all()).results||[]).map(r => r.accession_no));
-    const missing = filings.filter(x => !ex.has(x.adsh));
-    const todo = missing.slice(0, maxNew);
-    const dCount = filings.filter(x => x.ft === "D").length;
-    const daCount = filings.filter(x => x.ft === "D/A").length;
+    const current=f=>f.fd>=startdt&&f.fd<=enddt;
+    const currentKeys=new Set(filings.filter(current).map(f=>f.adsh));
+    const priorRows=await formDArchiveRows(env,filings);
+    const before=formDArchiveMembership(filings,priorRows);
+    // Oldest unacquired filings first so the rolling window doesn't strand them;
+    // reserve up to five of the existing request budget for late historical records.
+    const previous=await env.DB.prepare("SELECT notes FROM ingestion_cursors WHERE stream='sec_form_d'").first();
+    const attempt=selectFormDWindowAttempt(before.missing,startdt,enddt,maxNew,previous?.notes);
+    const todo=indexResult.rateLimited?[]:attempt.todo;
+    const dCount = filings.filter(x => current(x)&&x.ft === "D").length;
+    const daCount = filings.filter(x => current(x)&&x.ft === "D/A").length;
     const { hash, key } = await putR2(env, "form-d-index", JSON.stringify({
-      captured_utc: started,
-      startdt,
-      enddt,
-      source_mode: indexResult.sourceMode,
-      partial_index: indexResult.partialIndex,
-      index_warning: indexResult.indexWarning,
-      upstream_total: indexResult.upstreamTotal,
-      unique_adsh: filings.length,
-      form_d_count: dCount,
-      form_da_count: daCount,
-      remaining_before: missing.length,
+      schema:"formd-window-membership@2",
+      captured_utc: started,startdt,enddt,source_mode:indexResult.sourceMode,
+      partial_index:indexResult.partialIndex,index_warning:indexResult.indexWarning,
+      coverage_basis:indexResult.coverageBasis,upstream_total:indexResult.upstreamTotal,
+      unique_adsh:filings.length,form_d_count:dCount,form_da_count:daCount,
+      source_days:indexResult.days,source_conflicting_accessions:indexResult.conflictingAccessions,
+      remaining_before:before.missing.length,observed_archive_conflicts:priorRows.filter(r=>before.conflicting.includes(r.accession_no)),
+      // Exact source candidate membership; source-day observations preserve
+      // alternative dates, including earlier-date filings disseminated later.
+      filings:filings.map(({adsh,cik,cikCandidates,fd,ft,disseminationDay})=>({adsh,cik,cikCandidates,fd,ft,disseminationDay})),
     }));
     const now = new Date().toISOString();
     const stmts = [];
     let failed = 0;
+    let lastCurrentAttempt=String(previous?.notes||"").match(/(?:^|, )current_attempt_after=([0-9-]+\|[0-9-]+)/)?.[1]||"";
+    let lastLateAttempt=String(previous?.notes||"").match(/(?:^|, )late_attempt_after=([0-9-]+\|[0-9-]+)/)?.[1]||"";
     for (let i = 0; i < todo.length; i++) {
       const it = todo[i];
-      if (i > 0) await defaultSleep(SEC_POLITE_DELAY_MS);
+      if(current(it))lastCurrentAttempt=it.fd+"|"+it.adsh;else lastLateAttempt=it.fd+"|"+it.adsh;
+      await defaultSleep(SEC_POLITE_DELAY_MS);
       const xUrl = "https://www.sec.gov/Archives/edgar/data/" + it.cik + "/" + it.adsh.replace(/-/g,"") + "/primary_doc.xml";
       try {
-        const xr = await fetchWithSecRetry(
-          xUrl,
-          { "user-agent": SEC_UA, accept: "application/xml,text/xml" },
-          { maxRetries: 1, baseDelayMs: 250 },
-        );
-        if (!xr.ok) { failed++; continue; }
-        const xml = await xr.text();
-        const xh = await sha256(xml);
-        const parsed = parseFormDPrimaryXml(xml, it.fb);
-        stmts.push(env.DB.prepare("INSERT OR IGNORE INTO form_d_filings VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)").bind(it.adsh,it.cik,it.fd,it.ft,parsed.entityName,parsed.entityType,parsed.state,parsed.city,parsed.industryGroup,parsed.totalOfferingUsd,parsed.totalSoldUsd,parsed.minInvestmentUsd,parsed.firstSaleDate,parsed.leadRelatedPerson,parsed.hasSalesComp,xUrl,now,xh,key));
+        const xr = await fetchWithSecRetry(xUrl,{"user-agent":SEC_UA,accept:"application/xml,text/xml"},{maxRetries:1,baseDelayMs:250});
+        if(!xr.ok){failed++;if(xr.status===429){indexResult.rateLimited=true;break;}continue;}
+        const source=await readBoundedSecText(xr,2*1024*1024);
+        const witness=validateFormDXml(source.text,it);
+        if(!witness){failed++;continue;}
+        const parsed=witness.parsed;
+        stmts.push(env.DB.prepare("INSERT OR IGNORE INTO form_d_filings VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)").bind(it.adsh,witness.cik,it.fd,it.ft,parsed.entityName,parsed.entityType,parsed.state,parsed.city,parsed.industryGroup,parsed.totalOfferingUsd,parsed.totalSoldUsd,parsed.minInvestmentUsd,parsed.firstSaleDate,parsed.leadRelatedPerson,parsed.hasSalesComp,xUrl,now,source.sha256,key));
       } catch { failed++; }
     }
-    if (stmts.length) await env.DB.batch(stmts);
-    const windowDbTot = (await env.DB.prepare("SELECT count(*) AS c FROM form_d_filings WHERE file_date >= ?").bind(startdt).first())?.c || 0;
-    const allDbTot = (await env.DB.prepare("SELECT count(*) AS c FROM form_d_filings").first())?.c || 0;
-    const remAfter = Math.max(0, missing.length - stmts.length);
-    const cursorNotes = `mode=${indexResult.sourceMode}, window=${startdt}..${enddt}, indexed_D=${dCount}, indexed_DA=${daCount}, remaining=${remAfter}` + (indexResult.indexWarning ? `, warn=${indexResult.indexWarning}` : "");
-    await upsertCursor(env, "sec_form_d", enddt, windowDbTot, indexResult.upstreamTotal, windowDbTot, failed, remAfter === 0 && !indexResult.partialIndex ? "complete" : "draining", cursorNotes);
-    await env.DB.prepare("INSERT INTO harvest_runs VALUES (?,?,?,'sec_form_d_complete',?,?,?,?,'ok',?)").bind(runId,started,new Date().toISOString(),filings.length,stmts.length,key,hash,indexResult.indexWarning).run();
-    return { ok:true, source_mode: indexResult.sourceMode, unique_upstream: filings.length, upstream_total: indexResult.upstreamTotal, parsed_new: stmts.length, failed, window_db_total: windowDbTot, db_total: allDbTot, remaining: remAfter, index_warning: indexResult.indexWarning };
+    let inserted=0;
+    if(stmts.length){
+      const writes=await env.DB.batch(stmts);
+      inserted=writes.reduce((n,w)=>n+(Number(w.meta?.changes)||0),0);
+    }
+    const after=formDArchiveMembership(filings,await formDArchiveRows(env,filings));
+    const matchedCurrent=after.matched.filter(id=>currentKeys.has(id)).length;
+    const missingCurrent=after.missing.filter(current).length;
+    const conflictCurrent=after.conflicting.filter(id=>currentKeys.has(id)).length;
+    const dbTotal=(await env.DB.prepare("SELECT count(*) AS c FROM form_d_filings").first())?.c||0;
+    const lateCandidates=filings.length-currentKeys.size;
+    const cursorNotes="mode="+indexResult.sourceMode+", window="+startdt+".."+enddt+
+      ", coverage_basis="+indexResult.coverageBasis+", observed_window_accessions="+currentKeys.size+
+      ", matched_window_accessions="+matchedCurrent+", remaining="+missingCurrent+", archive_conflicts="+conflictCurrent+
+      ", late_disseminated_accessions="+lateCandidates+", late_missing="+(after.missing.length-missingCurrent)+
+      ", late_archive_conflicts="+(after.conflicting.length-conflictCurrent)+", source_conflicts="+indexResult.conflictingAccessions.length+
+      ", master_days="+indexResult.days.filter(d=>d.source==="sec_daily_master"&&d.complete).length+
+      ", provisional_days="+indexResult.days.filter(d=>!d.complete).length+", rate_limited="+indexResult.rateLimited+", current_attempt_after="+lastCurrentAttempt+", late_attempt_after="+lastLateAttempt+", indexed_D="+dCount+", indexed_DA="+daCount+
+      (indexResult.indexWarning?", warn="+indexResult.indexWarning:"");
+    const state=indexResult.partialIndex||indexResult.rateLimited||after.conflicting.length?"partial":missingCurrent>0?"draining":"complete";
+    await upsertCursor(env,"sec_form_d",enddt,matchedCurrent,currentKeys.size,matchedCurrent,failed+after.conflicting.length+indexResult.conflictingAccessions.length,state,cursorNotes);
+    await env.DB.prepare("INSERT INTO harvest_runs VALUES (?,?,?,'sec_form_d_complete',?,?,?,?,'ok',?)").bind(runId,started,new Date().toISOString(),filings.length,inserted,key,hash,indexResult.indexWarning).run();
+    return {ok:true,source_mode:indexResult.sourceMode,unique_upstream:filings.length,upstream_total:currentKeys.size,
+      parsed_new:inserted,failed,window_db_total:matchedCurrent,db_total:dbTotal,remaining:missingCurrent,
+      archive_conflicts:after.conflicting.length,late_candidates:lateCandidates,index_warning:indexResult.indexWarning};
   } catch (err) {
     await env.DB.prepare("INSERT INTO harvest_runs VALUES (?,?,?,'sec_form_d_complete',0,0,NULL,NULL,'error',?)").bind(runId,started,new Date().toISOString(),String(err?.message||err)).run();
-    return { ok:false, error:String(err?.message||err) };
+    try{await env.DB.prepare("UPDATE ingestion_cursors SET status='error',notes=CASE WHEN instr(COALESCE(notes,''),'latest acquisition failed')>0 THEN notes ELSE substr(COALESCE(notes,''),1,1500)||' | latest acquisition failed; prior coverage retained' END WHERE stream='sec_form_d'").run()}catch{}
+    return {ok:false,error:String(err?.message||err)};
   }
 }
 
@@ -606,7 +642,7 @@ async function getStats(env) {
     formd_total: f?.c||0, formd_latest: f?.d||null, formd_usd: f?.s||0,
     awards_total: aw?.c||0, awards_usd: aw?.s||0,
     paid_orders: paymentSummary.paid_orders, realized_cash_usd: paymentSummary.realized_cash_usd,
-    cursors: curs?.results||[], runs: runs?.results||[],
+    cursors: (curs?.results||[]).map(projectFormDCursor), runs: runs?.results||[],
     mcp_telemetry: tel,
     commercial_funnel,
   };
