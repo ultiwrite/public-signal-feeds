@@ -32,7 +32,9 @@ import {
   summarizeCommercialFunnel,
   summarizeTelemetryRows,
 } from "./telemetryConversion.js";
-const VER = "2.4.1";
+import { BMC_SNAPSHOT_LIMIT, BMC_MAX_RESPONSE_BYTES, BMC_DB_KEY_LIMIT, authoritativeCount,
+  bmcSnapshotOffset, bmcArchiveKey, buildBmcSnapshotPlan, measureBmcSnapshot } from "./bmcCoverage.js";
+const VER = "2.4.2";
 const SEC_UA = "DWS-Public-Signals/2.0 (dennisl@dwsoffshorepartners.com)";
 const DOT_UA = "DWS-Public-Signals/2.0";
 const INDEXNOW_KEY = "e8c4f19b7a2d4c6e91f0b3a8d5e72c14";
@@ -129,7 +131,24 @@ async function verifyStripeSig(rawBody, sigHeader, secret) {
 
 const SOCRATA_RETRY_STATUSES = new Set([429, 500, 502, 503, 504]);
 const SOCRATA_MAX_RETRY_WAIT_MS = 1500;
-async function socrata(ds, params, { maxRetries = 2, baseDelayMs = 300 } = {}) {
+async function readBoundedSocrataJson(response, maxBytes) {
+  const contentLength=Number(response.headers.get("content-length")??0);
+  if(contentLength>maxBytes)throw new Error("Socrata bounded response size exceeded");
+  if(!response.body)throw new Error("Socrata source body unavailable");
+  const reader=response.body.getReader(),decoder=new TextDecoder("utf-8",{fatal:true});
+  let bytes=0,text="";
+  try {
+    while(true){
+      const {done,value}=await reader.read();if(done)break;
+      bytes+=value.byteLength;
+      if(bytes>maxBytes){await reader.cancel();throw new Error("Socrata bounded response size exceeded")}
+      text+=decoder.decode(value,{stream:true});
+    }
+    text+=decoder.decode();
+    return JSON.parse(text);
+  } finally {reader.releaseLock()}
+}
+async function socrata(ds, params, { maxRetries = 2, baseDelayMs = 300, maxResponseBytes = null } = {}) {
   const url = "https://data.transportation.gov/resource/" + ds + ".json?" + new URLSearchParams(params).toString();
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     let r;
@@ -140,7 +159,7 @@ async function socrata(ds, params, { maxRetries = 2, baseDelayMs = 300 } = {}) {
       await defaultSleep(baseDelayMs * (attempt + 1));
       continue;
     }
-    if (r.ok) return r.json();
+    if (r.ok) return maxResponseBytes==null ? r.json() : readBoundedSocrataJson(r,maxResponseBytes);
     const err = new Error("Socrata " + ds + " HTTP " + r.status);
     // Permanent HTTP failures must not fall into the network retry catch.
     if (!SOCRATA_RETRY_STATUSES.has(r.status) || attempt === maxRetries) throw err;
@@ -240,41 +259,66 @@ async function harvestMotusComplete(env) {
   }
 }
 
-// Stream 1B: FMCSA Pending BMC-35 Cancellations (3uet-3z4i, cancl_effective_date >= today) — cursor paginated
+// Stream 1B: FMCSA pending cancellations — bounded current-source snapshot and missing-key-first ingestion.
 async function harvestPendingCancels(env, batchLimit = 240) {
   const started = new Date().toISOString();
   const runId = "bmc35-" + Date.now() + "-" + Math.random().toString(36).slice(2,6);
   try {
-    const todayC = ymdC(0);
-    const cntR = await socrata("3uet-3z4i", { $select: "count(*)", $where: "cancl_effective_date >= '" + todayC + "'" });
-    const upTotal = Number(cntR?.[0]?.count || 0);
-    const cur = await env.DB.prepare("SELECT cursor_offset, cursor_date FROM ingestion_cursors WHERE stream='fmcsa_bmc35_pending'").first();
-    let offset = (cur && cur.cursor_date === ymdI(0) && cur.cursor_offset < upTotal) ? cur.cursor_offset : 0;
-    const rows = await socrata("3uet-3z4i", { $where: "cancl_effective_date >= '" + todayC + "'", $order: "cancl_effective_date ASC, usdot_number ASC", $limit: String(batchLimit), $offset: String(offset) });
-    const dots = [...new Set(rows.map(r => String(r.usdot_number||"").trim()).filter(d => /^\d+$/.test(d)))];
-    const cenM = new Map();
-    for (const b of chunk(dots, 80)) {
-      const inc = b.map(d => "'" + d + "'").join(",");
-      const cR = await socrata("az4n-8mr2", { $select: "dot_number,legal_name,phy_city,phy_state,phy_zip,power_units,add_date,hm_ind", $where: "dot_number in (" + inc + ")", $limit: "200" }).catch(()=>[]);
-      for (const c of cR) if (c.dot_number) cenM.set(String(c.dot_number).trim(), c);
+    const todayC=ymdC(0), today=fmtD(todayC), where="cancl_effective_date >= '"+todayC+"'";
+    const count=async()=>authoritativeCount(await socrata("3uet-3z4i",{$select:"count(*)",$where:where},{maxResponseBytes:8192}));
+    const before=await count();
+    const cur=await env.DB.prepare("SELECT cursor_offset, notes FROM ingestion_cursors WHERE stream='fmcsa_bmc35_pending'").first();
+    const offset=bmcSnapshotOffset(before,cur);
+    const rows=await socrata("3uet-3z4i",{$where:where,
+      $order:"cancl_effective_date ASC, usdot_number ASC, policy_no ASC, insurance_company_name ASC, effective_date ASC, docket_number ASC",
+      $limit:String(BMC_SNAPSHOT_LIMIT+1),$offset:String(offset)},{maxResponseBytes:BMC_MAX_RESPONSE_BYTES});
+    const after=await count().catch(()=>null);
+    const readKeys=async()=>{
+      const result=await env.DB.prepare("SELECT cancel_key,last_seen_utc,docket_number,ins_form_code,ins_type_desc,insurance_company_name,max_cov_amount,effective_date FROM motus_pending_cancellations WHERE cancl_effective_date >= ? ORDER BY cancel_key LIMIT ?").bind(today,BMC_DB_KEY_LIMIT+1).all();
+      if(!Array.isArray(result.results))throw new Error("BMC archive membership read unavailable");
+      if(result.results.length<=BMC_DB_KEY_LIMIT)return result.results;
+      const currentKeys=[...new Set(rows.map(r=>bmcArchiveKey(r,todayC)).filter(Boolean))];
+      const reads=chunk(currentKeys,80).map(keys=>env.DB.prepare("SELECT cancel_key,last_seen_utc,docket_number,ins_form_code,ins_type_desc,insurance_company_name,max_cov_amount,effective_date FROM motus_pending_cancellations WHERE cancel_key IN ("+keys.map(()=>"?").join(",")+")").bind(...keys));
+      const exact=[];
+      for(const group of chunk(reads,25)){
+        const resultBatch=await env.DB.batch(group);
+        for(const row of resultBatch){if(!Array.isArray(row.results))throw new Error("BMC exact membership read unavailable");exact.push(...row.results)}
+      }
+      return exact;
+    };
+    const plan=buildBmcSnapshotPlan({rows,before,after,offset,todayC,knownRows:await readKeys(),batchLimit});
+    // Full bounded official source response is retained before projection. Raw
+    // variants sharing a normalized key are preserved even though D1 cannot
+    // represent that collision without a separately reviewed schema change.
+    const {hash,key}=await putR2(env,"bmc35-pending",JSON.stringify({
+      schema:"bmc35-source-snapshot@1",scope_date:today,offset,count_before:before,count_after:after,
+      snapshot_coherent:plan.coherent,source_rows_returned:rows.length,rows,
+    }));
+    const dots=[...new Set(plan.selected.map(x=>String(x.row.usdot_number).trim()))];
+    const cenM=new Map();
+    for(const b of chunk(dots,80)){
+      const inc=b.map(d=>"'"+d+"'").join(",");
+      const cR=await socrata("az4n-8mr2",{$select:"dot_number,legal_name,phy_city,phy_state,phy_zip,power_units,add_date,hm_ind",$where:"dot_number in ("+inc+")",$limit:"200"}).catch(()=>[]);
+      for(const c of cR)if(c.dot_number)cenM.set(String(c.dot_number).trim(),c);
     }
-    const { hash, key } = await putR2(env, "bmc35-pending", JSON.stringify({ captured_utc: started, offset, upTotal, count: rows.length, rows }));
-    const now = new Date().toISOString();
-    const stmts = rows.filter(r => r.usdot_number).map(r => {
-      const dot = String(r.usdot_number).trim(), c = cenM.get(dot)||{};
-      const ck = dot + ":" + (r.policy_no||"") + ":" + (r.cancl_effective_date||"");
-      const pu = c.power_units!=null&&Number.isFinite(Number(c.power_units))?Number(c.power_units):null;
-      const mc = r.max_cov_amount!=null&&Number.isFinite(Number(r.max_cov_amount))?Number(r.max_cov_amount):null;
-      return env.DB.prepare("INSERT INTO motus_pending_cancellations VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(cancel_key) DO UPDATE SET legal_name=COALESCE(excluded.legal_name,motus_pending_cancellations.legal_name),power_units=COALESCE(excluded.power_units,motus_pending_cancellations.power_units),last_seen_utc=excluded.last_seen_utc").bind(ck,dot,r.docket_number||null,c.legal_name||null,c.phy_city||null,c.phy_state||null,c.phy_zip||null,pu,c.add_date?fmtD(c.add_date):null,c.hm_ind||null,r.ins_form_code||null,r.ins_type_desc||null,r.policy_no||null,r.insurance_company_name||null,mc,r.effective_date?fmtD(r.effective_date):null,fmtD(r.cancl_effective_date),now,now,hash,key);
+    const now=new Date().toISOString();
+    const stmts=plan.selected.map(({key:ck,row:r})=>{
+      const dot=String(r.usdot_number).trim(),c=cenM.get(dot)||{};
+      const pu=c.power_units!=null&&Number.isFinite(Number(c.power_units))?Number(c.power_units):null;
+      const mc=r.max_cov_amount!=null&&Number.isFinite(Number(r.max_cov_amount))?Number(r.max_cov_amount):null;
+      return env.DB.prepare("INSERT INTO motus_pending_cancellations VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(cancel_key) DO UPDATE SET docket_number=excluded.docket_number,legal_name=COALESCE(excluded.legal_name,motus_pending_cancellations.legal_name),phy_city=COALESCE(excluded.phy_city,motus_pending_cancellations.phy_city),phy_state=COALESCE(excluded.phy_state,motus_pending_cancellations.phy_state),phy_zip=COALESCE(excluded.phy_zip,motus_pending_cancellations.phy_zip),power_units=COALESCE(excluded.power_units,motus_pending_cancellations.power_units),ins_form_code=excluded.ins_form_code,ins_type_desc=excluded.ins_type_desc,insurance_company_name=excluded.insurance_company_name,max_cov_amount=excluded.max_cov_amount,effective_date=excluded.effective_date,last_seen_utc=excluded.last_seen_utc,source_sha256=excluded.source_sha256,r2_key=excluded.r2_key").bind(ck,dot,r.docket_number||null,c.legal_name||null,c.phy_city||null,c.phy_state||null,c.phy_zip||null,pu,c.add_date?fmtD(c.add_date):null,c.hm_ind||null,r.ins_form_code||null,r.ins_type_desc||null,r.policy_no||null,r.insurance_company_name||null,mc,r.effective_date?fmtD(r.effective_date):null,fmtD(r.cancl_effective_date),now,now,hash,key);
     });
-    for (const p of chunk(stmts, 50)) await env.DB.batch(p);
-    const nextOff = offset + rows.length;
-    const dbTot = (await env.DB.prepare("SELECT count(*) AS c FROM motus_pending_cancellations WHERE cancl_effective_date >= ?").bind(ymdI(0)).first())?.c || 0;
-    await upsertCursor(env, "fmcsa_bmc35_pending", ymdI(0), nextOff >= upTotal ? 0 : nextOff, upTotal, dbTot, 0, nextOff >= upTotal ? "complete" : "draining", "offset=" + nextOff + "/" + upTotal);
+    for(const p of chunk(stmts,50))await env.DB.batch(p);
+    const measured=measureBmcSnapshot(plan,await readKeys());
+    await upsertCursor(env,"fmcsa_bmc35_pending",today,measured.nextOffset,measured.rawTotal,measured.matching,
+      plan.invalidRows+plan.collisionKeys.length+(after===null?1:0),measured.status,measured.notes);
     await env.DB.prepare("INSERT INTO harvest_runs VALUES (?,?,?,'fmcsa_bmc35_pending',?,?,?,?,'ok',NULL)").bind(runId,started,new Date().toISOString(),rows.length,stmts.length,key,hash).run();
-    return { ok:true, offset, nextOff, upstream_total: upTotal, db_total: dbTot };
+    return {ok:true,offset,nextOff:measured.nextOffset,upstream_total:measured.rawTotal,db_total:measured.matching,
+      selected:stmts.length,missing_eligible:measured.missing,changed_remaining:measured.changedRemaining,conflicting_keys:plan.collisionKeys.length,snapshot_coherent:plan.coherent,status:measured.status};
   } catch (err) {
     await env.DB.prepare("INSERT INTO harvest_runs VALUES (?,?,?,'fmcsa_bmc35_pending',0,0,NULL,NULL,'error',?)").bind(runId,started,new Date().toISOString(),String(err?.message||err)).run();
+    // Preserve last evidenced counts and timestamp; a failed retrieval is not a clean zero.
+    try { await env.DB.prepare("UPDATE ingestion_cursors SET status='error',notes=CASE WHEN instr(COALESCE(notes,''),'latest acquisition failed')>0 THEN notes ELSE substr(COALESCE(notes,''),1,1500) || ' | latest acquisition failed; prior coverage retained' END WHERE stream='fmcsa_bmc35_pending'").run() } catch {}
     return { ok:false, error:String(err?.message||err) };
   }
 }
@@ -515,6 +559,7 @@ function archiveCoverageBlock(cursors, streams = ARCHIVE_STREAM_LABELS.map(([id]
     const status = cursors.find(c => c.stream === stream)?.status;
     const detail = status === "complete" ? "tracked window reported complete"
       : status === "draining" ? "acquisition incomplete"
+      : status === "partial" ? "source or normalization coverage partial"
       : status === "ok" ? "bounded acquisition reported OK"
       : status ? "coverage requires verification" : "status unknown";
     return esc(label + ": " + detail);

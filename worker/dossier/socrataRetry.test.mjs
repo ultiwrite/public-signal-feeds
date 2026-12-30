@@ -53,7 +53,7 @@ test("authenticated BMC-35 harvest logs deferred upstream failure without archiv
   try {
     const env = {
       HARVEST_SECRET:"fixture",
-      DB:{prepare(sql){assert.match(sql,/INSERT INTO harvest_runs/); return {
+      DB:{prepare(sql){if(sql.startsWith("UPDATE ingestion_cursors"))return {async run(){return {}}};assert.match(sql,/INSERT INTO harvest_runs/); return {
         bind(...args){logs.push(args); return {async run(){return {}}}}
       }}},
       ARCHIVE:{async put(){assert.fail("archive write after failed upstream")}},
