@@ -98,3 +98,29 @@ node cli/dws-signals.mjs status
 - `actors/sec-form-d-daily` (`form-d-filing-parsed` @ $0.02/filing)
 
 Current BMC-35 source snapshot, archive membership coverage, and normalization limits are documented in [worker/BMC35_COVERAGE.md](worker/BMC35_COVERAGE.md).
+
+### SEC Form D source coverage
+
+The rolling acquisition window uses the SEC EDGAR daily master indexes for completed
+weekdays when available, and date-partitioned EFTS observations where the daily
+index is unavailable or not yet final. SEC full-text search counts documents and
+can change while paging; they are not a unique-filing denominator. The archive's
+current-window coverage uses exact accession/date/form/issuer membership of the
+discovered index, and provisional days are explicitly partial. An observed-only
+100% is not full-window coverage. Inspect `coverage_basis`,
+`coverage_of_discovered_only`, and `full_window_coverage_established` in
+`/api/status` or `/api/control-plane` before purchasing.
+
+Daily dissemination indexes can carry earlier filing dates, including later
+corrections. Those observations retain their actual filing dates and are not
+counted as newly filed on the dissemination date. Conflicting previously
+archived dates or issuer/form identities are retained as conflict evidence in the
+content-addressed index receipt, not silently overwritten. XML retrieval must
+return a live SEC Form D/D-A document with a primary issuer tied to the discovered
+accession's CIK candidates; failed or invalid XML is not a normalized filing.
+The existing bounded XML acquisition budget rotates among missing accessions
+rather than getting stuck on permanently failing records. No additional paid
+service or checkout changes.
+
+Source documentation: [SEC Accessing EDGAR Data](https://www.sec.gov/search-filings/edgar-search-assistance/accessing-edgar-data)
+and [EDGAR Full Text Search FAQ](https://www.sec.gov/edgar/search/efts-faq.html).
