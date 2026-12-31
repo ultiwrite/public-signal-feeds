@@ -37,8 +37,8 @@ import {
   summarizeTelemetryRows,
 } from "./telemetryConversion.js";
 import { BMC_SNAPSHOT_LIMIT, BMC_MAX_RESPONSE_BYTES, BMC_DB_KEY_LIMIT, authoritativeCount,
-  bmcSnapshotOffset, bmcArchiveKey, buildBmcSnapshotPlan, measureBmcSnapshot } from "./bmcCoverage.js";
-const VER = "2.4.3";
+  bmcSnapshotOffset, bmcArchiveKey, buildBmcSnapshotPlan, measureBmcSnapshot, readLatestBmcSnapshot, filterLatestBmcRows } from "./bmcCoverage.js";
+const VER = "2.4.4";
 const SEC_UA = "DWS-Public-Signals/2.0 (dennisl@dwsoffshorepartners.com)";
 const DOT_UA = "DWS-Public-Signals/2.0";
 const INDEXNOW_KEY = "e8c4f19b7a2d4c6e91f0b3a8d5e72c14";
@@ -639,6 +639,8 @@ async function getStats(env) {
   return {
     motus_total: m?.c||0, motus_latest: m?.d||null, motus_susp: ms?.c||0, motus_auth: ma?.c||0,
     bmc35_pending: bmc?.c||0,
+    bmc35_archive_records: bmc?.c||0,
+    bmc35_count_semantics:"Historical archive records, not current source membership",
     formd_total: f?.c||0, formd_latest: f?.d||null, formd_usd: f?.s||0,
     awards_total: aw?.c||0, awards_usd: aw?.s||0,
     paid_orders: paymentSummary.paid_orders, realized_cash_usd: paymentSummary.realized_cash_usd,
@@ -891,7 +893,7 @@ async function handleMcp(req, env) {
   if (m === "tools/list") return jsonR({ jsonrpc:"2.0", id, result:{ tools:[
     { name:"lookup_usdot_motus", description:"Live post-L&I FMCSA MOTUS lookup of carrier authority, active BIPD insurance, pending BMC-35 cancellations, and suspension notices by USDOT.", inputSchema:{ type:"object", properties:{ usdot:{ type:"string" } }, required:["usdot"] }, _meta:SIGNALS_TOOL_META, annotations:{readOnlyHint:true} },
     { name:"query_motus_events", description:"Query archived FMCSA MOTUS involuntary suspension notices and newly active motor carrier authorities; check get_archive_status for current coverage.", inputSchema:{ type:"object", properties:{ event_type:{ type:"string", enum:["suspension_notice","new_authority"] }, state:{ type:"string" }, min_power_units:{ type:"integer" }, limit:{ type:"integer" } } }, _meta:SIGNALS_TOOL_META, annotations:{readOnlyHint:true} },
-    { name:"query_pending_cancellations", description:"Query upcoming FMCSA BMC-35 commercial trucking insurance cancellations (pre-suspension X-dates) with insurer name, fleet size, and cancellation effective date.", inputSchema:{ type:"object", properties:{ state:{ type:"string" }, min_power_units:{ type:"integer" }, limit:{ type:"integer" } } }, _meta:SIGNALS_TOOL_META, annotations:{readOnlyHint:true} },
+    { name:"query_pending_cancellations", description:"Query unambiguous FMCSA BMC-35 notices present in the latest archived coherent source snapshot, not live insurance status. Historical archive: /api/bmc35/search. Missing or conflicting rows are not clearance.", inputSchema:{ type:"object", properties:{ state:{ type:"string" }, min_power_units:{ type:"integer" }, limit:{ type:"integer" } } }, _meta:SIGNALS_TOOL_META, annotations:{readOnlyHint:true} },
     { name:"query_form_d_filings", description:"Query archived XML-parsed SEC EDGAR Form D private offerings with reported offering size, amount sold, industry, state, and lead officer/GP; check get_archive_status for current coverage.", inputSchema:{ type:"object", properties:{ state:{ type:"string" }, industry:{ type:"string" }, min_offering_usd:{ type:"number" }, limit:{ type:"integer" } } }, _meta:SIGNALS_TOOL_META, annotations:{readOnlyHint:true} },
     { name:"query_federal_awards", description:"Query recent US federal prime contract awards ($250k-$25M commercial contractor band) from USAspending.gov.", inputSchema:{ type:"object", properties:{ state:{ type:"string" }, min_usd:{ type:"number" }, limit:{ type:"integer" } } }, _meta:SIGNALS_TOOL_META, annotations:{readOnlyHint:true} },
     { name:"check_dossier_coverage", description:"Free archive coverage check for a USDOT number, SEC CIK or exact Form D issuer. Returns counts and an optional $15 single-entity export link only for a unique match. No purchase is made.", inputSchema:{type:"object",properties:{target:{type:"string",maxLength:180}},required:["target"],additionalProperties:false}, annotations:{readOnlyHint:true} },
@@ -1000,9 +1002,13 @@ async function handleMcp(req, env) {
     }
     if (n === "query_pending_cancellations") {
       await recordFunnelEvent(env, { stage: "SUBSTANTIVE_TOOL_USE", sourceTool: n, req });
-      const c=[], v=[]; if(a.state){c.push("UPPER(phy_state)=UPPER(?)");v.push(String(a.state).trim());} if(Number.isFinite(Number(a.min_power_units))){c.push("COALESCE(power_units,0)>=?");v.push(Number(a.min_power_units));}
-      const r = await env.DB.prepare("SELECT usdot_number,docket_number,legal_name,phy_city,phy_state,power_units,ins_form_code,insurance_company_name,max_cov_amount,cancl_effective_date,first_observed_utc FROM motus_pending_cancellations " + (c.length?"WHERE "+c.join(" AND "):"") + " ORDER BY cancl_effective_date ASC, COALESCE(power_units,0) DESC LIMIT ?").bind(...v,lim).all();
       const bf = backfillHint("bmc35");
+      const snapshot=await readLatestBmcSnapshot(env);
+      if(!snapshot.ok)return jsonR({jsonrpc:"2.0",id,result:{content:[
+        {type:"text",text:JSON.stringify({ok:false,error:"current_snapshot_unavailable",reason:snapshot.reason,max_free_rows:100,commercial_export:bf,absence_not_clearance:true,historical_search:"/api/bmc35/search"})}
+      ]}});
+      const matching=filterLatestBmcRows(snapshot.rows,{state:String(a.state??"").trim().toUpperCase(),minPowerUnits:Number.isFinite(Number(a.min_power_units))?Number(a.min_power_units):null});
+      const r={results:matching.slice(0,lim).map(({policy_no,cancel_key,r2_key,...row})=>row)};
       const escalation = buildUltiwriteEscalationHint("Motor-carrier pending BMC-35 cancellation & financial continuity investigation");
       const cid = generateContinuationId(n, CUSTOM_BACKFILL_SKU);
       const commercial_continuation = r.results.length > 0
@@ -1010,14 +1016,14 @@ async function handleMcp(req, env) {
             origin,
             toolName: n,
             continuationId: cid,
-            establishedForFree: `Returned ${r.results.length} upcoming FMCSA BMC-35 cancellation notice(s) (free cap: 100 rows).`,
-            unresolvedGap: "Free extract stops at 100 rows and does not reconcile replacement COIs, processor revenue stability, or counterparty financials.",
-            whyPaidAddsValue: "Scoped $49 backfill exports up to 5,000 pending cancellations by state/window; Ultiwrite evaluates carrier continuity and COI document forensics.",
+            establishedForFree: `Returned ${r.results.length} source-matched FMCSA BMC-35 notice(s) from the latest archived snapshot (free cap: 100 rows).`,
+            unresolvedGap: "Free view is capped at 100 rows, excludes conflicting or missing matches, and does not reconcile replacement COIs, processor revenue stability, or counterparty financials.",
+            whyPaidAddsValue: "Scoped $49 backfill exports up to 5,000 historical archived cancellation records by state/window; Ultiwrite evaluates carrier continuity and COI document forensics.",
             primaryOffer: {
               sku: CUSTOM_BACKFILL_SKU,
               price_usd: 49,
               pricing_model: "one_time",
-              deliverable: "Up to 5,000 scoped BMC-35 pending cancellation rows (CSV + JSON)",
+              deliverable: "Up to 5,000 scoped historical BMC-35 archive rows (CSV + JSON)",
               required_input: `Enter scope "${bf.scope_example}" at checkout`,
               checkout_url: PAY.backfill_49,
               retrieval_mechanism: "Instant redirect to https://signals.estcheck.com/fulfill?session_id={CHECKOUT_SESSION_ID}",
@@ -1030,8 +1036,8 @@ async function handleMcp(req, env) {
         : null;
       if (commercial_continuation) await recordQualified(CUSTOM_BACKFILL_SKU, cid);
       return jsonR({ jsonrpc:"2.0", id, result:{ content:[
-        { type:"text", text: JSON.stringify({ count:r.results.length, max_free_rows:100, commercial_export:bf, counterparty_investigation_escalation: escalation, ...(commercial_continuation ? { commercial_continuation } : {}), rows:r.results }, null, 2) },
-        { type:"text", text: signalsMd("Pending BMC-35 Insurance Cancellations", [`Returned **${r.results.length}** upcoming cancellation row(s) (free MCP cap: 100 rows).`, `Scoped CSV/JSON backfill up to 5,000 rows ($49): ${commercial_continuation ? commercial_continuation.recommended_offer.tracked_continue_url : PAY.backfill_49} (scope: \`${bf.scope_example}\`).`]) }
+        { type:"text", text: JSON.stringify({ ok:true, count:r.results.length, total_matched:matching.length, coverage:snapshot.coverage, max_free_rows:100, commercial_export:bf, counterparty_investigation_escalation: escalation, ...(commercial_continuation ? { commercial_continuation } : {}), rows:r.results }, null, 2) },
+        { type:"text", text: signalsMd("Latest Archived BMC-35 Notices", [`Returned **${r.results.length}** source-matched cancellation notice(s) (free MCP cap: 100 rows). Snapshot observed ${snapshot.coverage.source_snapshot_observed_utc}; not live insurance status.`, `Scoped CSV/JSON backfill up to 5,000 rows ($49): ${commercial_continuation ? commercial_continuation.recommended_offer.tracked_continue_url : PAY.backfill_49} (scope: \`${bf.scope_example}\`).`]) }
       ] } });
     }
     if (n === "query_form_d_filings") {
@@ -1365,10 +1371,10 @@ export default {
       // Construct the export before recording successful fulfillment. The
       // conditional update emits delivery only on the first successful build.
       let response;
-      if (fmt === "json") response = jsonR({ order_sku: rec.product_sku, stream, count: rows.length, rows }, 200, privateHeaders);
+      if (fmt === "json") response = jsonR({ order_sku: rec.product_sku, stream, count: rows.length, ...(stream==="bmc35"?{view:"archive",current_membership_established:false,latest_snapshot_endpoint:"/api/bmc35/search?view=latest_snapshot"}:{}), rows }, 200, privateHeaders);
       else {
         const cols = Object.keys(rows[0]);
-        response = new Response([cols.join(","), ...rows.map(r => cols.map(k => csv(r[k])).join(","))].join("\n"), { headers: { "content-type": "text/csv; charset=utf-8", "content-disposition": 'attachment; filename="dws-paid-'+stream+'-'+ymdI(0)+'.csv"', ...privateHeaders } });
+        response = new Response([cols.join(","), ...rows.map(r => cols.map(k => csv(r[k])).join(","))].join("\n"), { headers: { "content-type": "text/csv; charset=utf-8", "content-disposition": 'attachment; filename="dws-paid-'+stream+'-'+ymdI(0)+'.csv"', ...(stream==="bmc35"?{"x-dws-source-scope":"historical_archive_not_current_membership"}:{}), ...privateHeaders } });
       }
       const marked = await env.DB.prepare("UPDATE realized_payments SET fulfilled_at = ? WHERE fulfillment_token = ? AND fulfilled_at IS NULL AND payment_status='paid' AND COALESCE(refunded_cents,0)=0").bind(new Date().toISOString(), tok).run();
       if ((marked?.meta?.changes ?? 0) > 0) await recordFunnelEvent(env, { stage: "REPORT_DELIVERED", sku: rec.product_sku, trafficClassOverride: "organic_external" });
@@ -1478,6 +1484,7 @@ export default {
           form_d: "/api/form-d/search",
           motus: "/api/motus/search",
           bmc35: "/api/bmc35/search",
+          bmc35_latest_snapshot: "/api/bmc35/search?view=latest_snapshot",
           awards: "/api/awards/search",
         },
         streams:{
@@ -1505,9 +1512,9 @@ export default {
     }
     if (p === "/api/bmc35/sample.json" || p === "/api/bmc35/sample.csv") {
       const rows = (await env.DB.prepare("SELECT usdot_number,docket_number,legal_name,phy_city,phy_state,phy_zip,power_units,add_date,hm_ind,ins_form_code,ins_type_desc,insurance_company_name,max_cov_amount,effective_date,cancl_effective_date,first_observed_utc,source_sha256 FROM motus_pending_cancellations ORDER BY cancl_effective_date ASC, COALESCE(power_units,0) DESC LIMIT 50").all()).results;
-      if (p.endsWith(".json")) return jsonR({ isSample:true, sampleLimit:50, searchEndpoint:"/api/bmc35/search", notice:"Bounded 50-row demonstration sample of US DOT FMCSA MOTUS pending BMC-35 cancellations. For production entity search use /api/bmc35/search.", count:rows.length, rows });
+      if (p.endsWith(".json")) return jsonR({ isSample:true, sampleLimit:50, view:"archive", current_membership_established:false, searchEndpoint:"/api/bmc35/search", latestSnapshotEndpoint:"/api/bmc35/search?view=latest_snapshot", notice:"Bounded 50-row historical archive sample of FMCSA BMC-35 notices. Rows are not current membership; use /api/bmc35/search?view=latest_snapshot for latest observed notices.", count:rows.length, rows });
       const cols = ["usdot_number","docket_number","legal_name","phy_city","phy_state","phy_zip","power_units","add_date","hm_ind","ins_form_code","ins_type_desc","insurance_company_name","max_cov_amount","effective_date","cancl_effective_date","first_observed_utc","source_sha256"];
-      return new Response([cols.join(","), ...rows.map(r => cols.map(k => csv(r[k])).join(","))].join("\n"), { headers:{ "content-type":"text/csv; charset=utf-8", "content-disposition":'attachment; filename="dws-fmcsa-bmc35-' + ymdI(0) + '.csv"' } });
+      return new Response([cols.join(","), ...rows.map(r => cols.map(k => csv(r[k])).join(","))].join("\n"), { headers:{ "content-type":"text/csv; charset=utf-8", "content-disposition":'attachment; filename="dws-fmcsa-bmc35-archive-' + ymdI(0) + '.csv"', "x-dws-source-scope":"historical_archive_not_current_membership" } });
     }
     if (p === "/api/form-d/sample.json" || p === "/api/form-d/sample.csv") {
       const st = (u.searchParams.get("state")||"").trim(), ind = (u.searchParams.get("industry")||"").trim();
@@ -1554,15 +1561,19 @@ export default {
       if (dq) return Response.redirect(u.origin + "/dot/" + dq, 302);
       const st = (u.searchParams.get("state")||"").trim().toUpperCase(), tp = (u.searchParams.get("type")||"").trim();
       const c=[], v=[]; if(/^[A-Z]{2}$/.test(st)){c.push("phy_state=?");v.push(st);} if(tp==="suspension_notice"||tp==="new_authority"){c.push("event_type=?");v.push(tp);}
-      const [rows, bmc] = await Promise.all([
+      const [rows, bmcSnapshot] = await Promise.all([
         env.DB.prepare("SELECT * FROM motus_events " + (c.length?"WHERE "+c.join(" AND "):"") + " ORDER BY event_date DESC, COALESCE(power_units,0) DESC LIMIT 60").bind(...v).all(),
-        env.DB.prepare("SELECT * FROM motus_pending_cancellations " + (/^[A-Z]{2}$/.test(st)?"WHERE phy_state=? ":"") + "ORDER BY cancl_effective_date ASC, COALESCE(power_units,0) DESC LIMIT 25").bind(...(/^[A-Z]{2}$/.test(st)?[st]:[])).all()
+        readLatestBmcSnapshot(env)
       ]);
+      const bmc={results:bmcSnapshot.ok?filterLatestBmcRows(bmcSnapshot.rows,{state:/^[A-Z]{2}$/.test(st)?st:""}).slice(0,25):[]};
+      const bmcCoverage=bmcSnapshot.ok
+        ? "Snapshot observed "+esc(bmcSnapshot.coverage.source_snapshot_observed_utc)+" · "+bmcSnapshot.coverage.matched_source_projection_rows+" matched of "+bmcSnapshot.coverage.eligible_unique_keys+" eligible unique source keys; "+bmcSnapshot.coverage.conflicting_keys+" conflicting keys excluded. Census fields may be stale; no live insurance clearance."
+        : "Latest coherent source snapshot is unavailable; no current membership asserted.";
       const body = "<span class='p w'>POST-L&amp;I FMCSA MOTUS FEED</span><h1>FMCSA MOTUS Suspensions, Pending BMC-35 Cancellations &amp; New Authorities</h1><p class='lead'>Archived official US DOT MOTUS datasets joined with fleet size, hazmat flag, carrier age, and incumbent insurer. Instant Stripe checkout &amp; self-serve CSV/JSON fulfillment.</p>"
         + await directArchiveCoverage(env, ["fmcsa_motus_events","fmcsa_bmc35_pending"])
         + "<div class='c'><form class='in' method='GET' action='/motus'><input name='dot' placeholder='Lookup any USDOT (e.g. 2792286)' pattern='[0-9]+' required><button class='btn' type='submit'>Live Lookup</button><a class='btn' style='margin-left:auto' href='"+PAY.motus_79mo+"'>Subscribe Archived Feed — $79/mo</a><a class='btn s' href='"+PAY.backfill_49+"'>Scoped Extract — $49</a></form>" + scopedBackfillNotice("motus")
         + "<form class='in' method='GET' action='/motus'><input name='state' placeholder='State (e.g. TX)' value='"+esc(st)+"' maxlength='2' style='width:120px'><select name='type'><option value=''>All Events</option><option value='suspension_notice' "+(tp==="suspension_notice"?"selected":"")+">30-Day Suspension Notices</option><option value='new_authority' "+(tp==="new_authority"?"selected":"")+">New Active Authorities</option></select><button class='btn s' type='submit'>Filter</button><a class='btn s' href='/api/motus/sample.csv'>Sample MOTUS CSV</a><a class='btn s' href='/api/bmc35/sample.csv'>Sample BMC-35 CSV</a></form></div>"
-        + "<h2>Upcoming Pending BMC-35 Insurance Cancellations ("+bmc.results.length+" shown)</h2><div class='sc'><table><thead><tr><th>Cancel Eff.</th><th>USDOT / MC</th><th>Carrier &amp; State</th><th>Fleet</th><th>Incumbent Insurer</th><th>Coverage</th></tr></thead><tbody>"
+        + "<h2>Latest Archived BMC-35 Notices ("+bmc.results.length+" shown)</h2><p class='m'>"+bmcCoverage+" <a href='/api/bmc35/search?view=latest_snapshot'>Latest observed source view</a> · <a href='/api/bmc35/search'>Historical archive</a>.</p><div class='sc'><table><thead><tr><th>Cancel Eff.</th><th>USDOT / MC</th><th>Carrier &amp; State</th><th>Fleet</th><th>Incumbent Insurer</th><th>Coverage</th></tr></thead><tbody>"
         + bmc.results.map(r=>"<tr><td><span class='p d'>"+esc(r.cancl_effective_date)+"</span></td><td><a href='/dot/"+esc(r.usdot_number)+"'><strong>"+esc(r.usdot_number)+"</strong></a> <span class='m'>"+esc(r.docket_number||"")+"</span></td><td><strong>"+esc(r.legal_name||"Pending Census")+"</strong> <span class='m'>"+esc([r.phy_city,r.phy_state].filter(Boolean).join(", "))+"</span></td><td>"+(r.power_units!=null?esc(r.power_units)+" trucks":"—")+"</td><td>"+esc(r.insurance_company_name||"—")+"</td><td>"+(r.max_cov_amount?"$"+Number(r.max_cov_amount).toLocaleString():"—")+"</td></tr>").join("")
         + "</tbody></table></div><h2>Involuntary Suspension Notices &amp; New Authorities ("+rows.results.length+" shown)</h2><div class='sc'><table><thead><tr><th>Date</th><th>Event</th><th>USDOT / MC</th><th>Carrier &amp; Location</th><th>Fleet</th><th>Incumbent Insurer</th><th>Cutoff</th></tr></thead><tbody>"
         + rows.results.map(r=>"<tr><td>"+esc(r.event_date)+"</td><td><span class='p "+(r.event_type==="suspension_notice"?"d":"o")+"'>"+(r.event_type==="suspension_notice"?"Suspension":"New Auth")+"</span></td><td><a href='/dot/"+esc(r.usdot_number)+"'><strong>"+esc(r.usdot_number)+"</strong></a><br><span class='m'>"+esc(r.docket_number||"")+"</span></td><td><strong>"+esc(r.legal_name||"Pending Census")+"</strong><br><span class='m'>"+esc([r.phy_city,r.phy_state,r.phy_zip].filter(Boolean).join(", "))+"</span></td><td>"+(r.power_units!=null?esc(r.power_units)+" trucks":"—")+"</td><td>"+esc(r.incumbent_insurer||"—")+"</td><td><strong>"+esc(r.effective_date||"—")+"</strong></td></tr>").join("")
@@ -1620,7 +1631,7 @@ export default {
       const urls = ["/","/motus","/form-d","/awards","/participation",...dots.map(d=>"/dot/"+d.usdot_number)];
       return new Response('<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'+urls.map(x=>"<url><loc>https://signals.estcheck.com"+x+"</loc></url>").join("")+"</urlset>", { headers:{ "content-type":"application/xml; charset=utf-8" } });
     }
-    if (p === "/llms.txt") return new Response("# DWS Public Signals (EstCheck)\nCanonical URL: https://signals.estcheck.com/\nVersion: " + VER + "\nMCP Endpoint: POST https://signals.estcheck.com/mcp\nTools: lookup_usdot_motus, query_motus_events, query_pending_cancellations, query_form_d_filings, query_federal_awards, get_archive_status, check_dossier_coverage\nIndexed Historical Search APIs (v2.3.0): /api/form-d/search , /api/motus/search , /api/bmc35/search , /api/awards/search\nFree Samples (50-row demo): /api/motus/sample.csv , /api/bmc35/sample.csv , /api/form-d/sample.csv , /api/awards/sample.csv\nInstant Checkout (Stripe Live + Automated Self-Serve Download):\n- Single-Entity Verified Dossier ($15): " + PAY.dossier_15 + " (enter exact USDOT or CIK reference from check_dossier_coverage)\n- Custom Backfill Extract ($49): " + PAY.backfill_49 + " (single-stream scoped CSV+JSON up to 5,000 rows; required scope format: " + BACKFILL_SCOPE_CONTRACT.required_scope_syntax + "; example: stream=motus state=TX 2026-12-01..2026-12-24)\n- FMCSA MOTUS Daily Feed ($79/mo): " + PAY.motus_79mo + "\n- SEC Form D Daily Feed ($99/mo): " + PAY.formd_99mo + "\nFulfillment Endpoint: https://signals.estcheck.com/fulfill?session_id={CHECKOUT_SESSION_ID}\nControl Plane JSON: https://signals.estcheck.com/api/control-plane\nCoverage: check get_archive_status before buying; archive records may be incomplete. Form D/A amendments repeat reported offering amounts, not new capital raised.\n", { headers:{ "content-type":"text/plain; charset=utf-8" } });
+    if (p === "/llms.txt") return new Response("# DWS Public Signals (EstCheck)\nCanonical URL: https://signals.estcheck.com/\nVersion: " + VER + "\nMCP Endpoint: POST https://signals.estcheck.com/mcp\nTools: lookup_usdot_motus, query_motus_events, query_pending_cancellations, query_form_d_filings, query_federal_awards, get_archive_status, check_dossier_coverage\nIndexed Historical Search APIs (v2.3.0): /api/form-d/search , /api/motus/search , /api/bmc35/search , /api/awards/search\nLatest observed BMC-35 source membership (not live insurance status): /api/bmc35/search?view=latest_snapshot\nFree Samples (50-row historical demo): /api/motus/sample.csv , /api/bmc35/sample.csv , /api/form-d/sample.csv , /api/awards/sample.csv\nInstant Checkout (Stripe Live + Automated Self-Serve Download):\n- Single-Entity Verified Dossier ($15): " + PAY.dossier_15 + " (enter exact USDOT or CIK reference from check_dossier_coverage)\n- Custom Backfill Extract ($49): " + PAY.backfill_49 + " (single-stream scoped CSV+JSON up to 5,000 rows; required scope format: " + BACKFILL_SCOPE_CONTRACT.required_scope_syntax + "; example: stream=motus state=TX 2026-12-01..2026-12-24)\n- FMCSA MOTUS Daily Feed ($79/mo): " + PAY.motus_79mo + "\n- SEC Form D Daily Feed ($99/mo): " + PAY.formd_99mo + "\nFulfillment Endpoint: https://signals.estcheck.com/fulfill?session_id={CHECKOUT_SESSION_ID}\nControl Plane JSON: https://signals.estcheck.com/api/control-plane\nCoverage: check get_archive_status before buying; archive records may be incomplete. Form D/A amendments repeat reported offering amounts, not new capital raised.\n", { headers:{ "content-type":"text/plain; charset=utf-8" } });
 
     if (p === "/") {
       const [st, topM, topF] = await Promise.all([
@@ -1630,7 +1641,7 @@ export default {
       ]);
       const body = "<span class='p o'>LONGITUDINAL PUBLIC-RECORD ARCHIVE · INSTANT STRIPE CHECKOUT &amp; FULFILLMENT</span><h1>Perishable Federal Commercial Events — Captured Over Time, Delivered Instantly</h1><p class='lead'>Official US DOT FMCSA MOTUS (suspensions, pending BMC-35 cancellations &amp; new authorities), US SEC EDGAR Form D private offerings, and USAspending commercial prime awards — continuously acquired with SHA-256 provenance receipts and instant post-checkout download of available archived records.</p>"
         + "<div class='g'><div class='c'><div class='m'>FMCSA MOTUS Events</div><div class='k'>"+st.motus_total.toLocaleString()+"</div><div class='m'>"+st.motus_susp+" suspensions · "+st.motus_auth+" new auths</div></div>"
-        + "<div class='c'><div class='m'>Pending BMC-35 Cancellations</div><div class='k'>"+st.bmc35_pending.toLocaleString()+"</div><div class='m'>30-day pre-suspension X-dates</div></div>"
+        + "<div class='c'><div class='m'>Archived BMC-35 Notice Records</div><div class='k'>"+st.bmc35_pending.toLocaleString()+"</div><div class='m'>Historical and current observations, not active insurance status</div></div>"
         + "<div class='c'><div class='m'>SEC Form D Filings</div><div class='k'>"+st.formd_total.toLocaleString()+"</div><div class='m'>"+esc(fmtUsd(st.formd_usd))+" sum of reported offering amounts (includes amendments; not capital raised)</div></div>"
         + "<div class='c'><div class='m'>Federal Prime Awards</div><div class='k'>"+st.awards_total.toLocaleString()+"</div><div class='m'>"+esc(fmtUsd(st.awards_usd))+" ($250k–$25M band)</div></div></div>"
         + archiveCoverageBlock(st.cursors)
