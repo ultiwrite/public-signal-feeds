@@ -10,6 +10,7 @@ export const SUBSTANTIVE_SIGNAL_TOOLS = new Set([
   "query_motus_events",
   "query_pending_cancellations",
   "query_form_d_filings",
+  "query_form_d_index",
   "query_federal_awards",
   "check_dossier_coverage",
 ]);
