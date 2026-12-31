@@ -1,3 +1,4 @@
+import { readLatestBmcSnapshot, filterLatestBmcRows } from "./bmcCoverage.js";
 import { projectFormDCursor } from "./formd.js";
 // Indexed historical search endpoints for DWS Public Signals (v2.3.0)
 // Replaces sample-only endpoints with full D1-backed, paginated, temporally filterable,
@@ -562,6 +563,8 @@ export async function handleMotusSearch(req, env, url) {
     };
     if (includePending) {
       payload.pendingCancellations = pendingRes?.results || [];
+      payload.pendingCancellationsScope = "indexed_historical_archive_not_current_membership";
+      payload.latestObservedCancellationsEndpoint = "/api/bmc35/search?view=latest_snapshot";
     }
     return jsonSearch(payload, 200, rateLimitHeaders(rl));
   } catch (err) {
@@ -575,6 +578,8 @@ export async function handleBmc35Search(req, env, url) {
 
   const sp = url.searchParams;
   const common = parseCommonParams(sp);
+  const view=sp.get("view")||"archive";
+  if(!["archive","latest_snapshot"].includes(view)||sp.getAll("view").length>1)common.errors.push("view must be archive or latest_snapshot");
   const usdotRaw = (sp.get("usdot") || "").trim();
   const state = (sp.get("state") || "").trim().toUpperCase();
   const insurer = (sp.get("insurer") || "").trim();
@@ -605,6 +610,17 @@ export async function handleBmc35Search(req, env, url) {
       400,
       rateLimitHeaders(rl)
     );
+  }
+
+  if(view==="latest_snapshot"){
+    const snapshot=await readLatestBmcSnapshot(env);
+    if(!snapshot.ok)return jsonSearch({ok:false,stream:"fmcsa_bmc35_pending",schemaVersion:SEARCH_SCHEMA_VERSION,
+      view,coverage:{status:"unavailable",reason:snapshot.reason,absentDoesNotEstablishClear:true},error:"current_snapshot_unavailable"},503,rateLimitHeaders(rl));
+    const matches=filterLatestBmcRows(snapshot.rows,{q:common.q,usdot,state,insurer,fromDate:common.fromDate,toDate:common.toDate,minPowerUnits});
+    const rows=matches.slice(common.offset,common.offset+common.limit);
+    return jsonSearch({ok:true,stream:"fmcsa_bmc35_pending",schemaVersion:SEARCH_SCHEMA_VERSION,view,count:rows.length,
+      coverage:snapshot.coverage,pagination:buildPagination({totalMatched:matches.length,limit:common.limit,offset:common.offset,returned:rows.length}),rows},
+      200,{...rateLimitHeaders(rl),"cache-control":"no-store"});
   }
 
   const where = [];
@@ -664,6 +680,9 @@ export async function handleBmc35Search(req, env, url) {
         stream: "fmcsa_bmc35_pending",
         schemaVersion: SEARCH_SCHEMA_VERSION,
         count: rows.length,
+        view:"archive",
+        current_membership_established:false,
+        current_view_endpoint:"/api/bmc35/search?view=latest_snapshot",
         query: {
           q: common.q || null,
           usdot,

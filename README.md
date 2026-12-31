@@ -124,3 +124,16 @@ service or checkout changes.
 
 Source documentation: [SEC Accessing EDGAR Data](https://www.sec.gov/search-filings/edgar-search-assistance/accessing-edgar-data)
 and [EDGAR Full Text Search FAQ](https://www.sec.gov/edgar/search/efts-faq.html).
+
+### Latest observed BMC-35 membership versus the historical archive (2.4.4)
+
+The existing `/api/bmc35/search` and paid historical extracts retain archived
+observations, even when a notice is no longer present or its effective date
+has passed. `/api/bmc35/search?view=latest_snapshot`, the MOTUS page's pending
+notice table and `query_pending_cancellations` now use the latest coherent
+same-day saved source receipt, checked against its source digest and matching
+stored source projections. Conflicting keys, missing rows, and mismatched
+source fields are excluded and counted. The last acquisition timestamp and
+coverage are explicit; missing/stale/corrupt snapshots are unavailable, not
+empty clearance. Census enrichment remains historical. Neither membership
+nor absence establishes present insurance, rescission or authority.
