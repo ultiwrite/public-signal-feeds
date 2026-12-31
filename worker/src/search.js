@@ -1,3 +1,4 @@
+import { parseObservedFormDIndexQuery, readObservedFormDIndex } from "./formdObservedIndex.js";
 import { readLatestBmcSnapshot, filterLatestBmcRows } from "./bmcCoverage.js";
 import { projectFormDCursor } from "./formd.js";
 // Indexed historical search endpoints for DWS Public Signals (v2.3.0)
@@ -252,6 +253,17 @@ async function enforceRateLimit(req, env) {
   return { blocked: null, rl };
 }
 
+export async function handleObservedFormDIndex(req,env,url) {
+  const {blocked,rl}=await enforceRateLimit(req,env);
+  if(blocked)return blocked;
+  let q;
+  try{q=parseObservedFormDIndexQuery(url.searchParams)}catch{
+    return jsonSearch({ok:false,error:"invalid_index_query",details:"Use only cik, accession_no, form_type, from_date, to_date, limit and offset; issuer/name/amount filters require XML archive search."},400,rateLimitHeaders(rl));
+  }
+  const result=await readObservedFormDIndex(env,q);
+  return jsonSearch(result,result.ok?200:503,rateLimitHeaders(rl));
+}
+
 export async function handleFormDSearch(req, env, url) {
   const { blocked, rl } = await enforceRateLimit(req, env);
   if (blocked) return blocked;
@@ -374,6 +386,8 @@ export async function handleFormDSearch(req, env, url) {
         }),
         provenance: {
           originalPublisher: "U.S. Securities and Exchange Commission (EDGAR)",
+          observedIndexEndpoint:"/api/form-d/observed-index",
+          digestNotice:"source_sha256 is the recorded source digest; r2_key may address an index receipt rather than the XML body. The index does not prove XML archive completeness.",
           upstreamDataset: "SEC EDGAR Form D / D-A primary_doc.xml",
           sourceTable: "form_d_filings",
           archiveBucket: "dws-public-signals-archive",

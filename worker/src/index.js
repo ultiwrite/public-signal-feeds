@@ -5,6 +5,7 @@ import {
   handleAwardsSearch,
   handleBmc35Search,
   handleFormDSearch,
+  handleObservedFormDIndex,
   handleMotusSearch,
 } from "./search.js";
 import {
@@ -39,7 +40,7 @@ import {
 } from "./telemetryConversion.js";
 import { BMC_SNAPSHOT_LIMIT, BMC_MAX_RESPONSE_BYTES, BMC_DB_KEY_LIMIT, authoritativeCount,
   bmcSnapshotOffset, bmcArchiveKey, buildBmcSnapshotPlan, measureBmcSnapshot, readLatestBmcSnapshot, filterLatestBmcRows } from "./bmcCoverage.js";
-const VER = "2.4.4";
+const VER = "2.4.5";
 const SEC_UA = "DWS-Public-Signals/2.0 (dennisl@dwsoffshorepartners.com)";
 const DOT_UA = "DWS-Public-Signals/2.0";
 const INDEXNOW_KEY = "e8c4f19b7a2d4c6e91f0b3a8d5e72c14";
@@ -895,6 +896,7 @@ async function handleMcp(req, env) {
     { name:"lookup_usdot_motus", description:"Live post-L&I FMCSA MOTUS lookup of carrier authority, active BIPD insurance, pending BMC-35 cancellations, and suspension notices by USDOT.", inputSchema:{ type:"object", properties:{ usdot:{ type:"string" } }, required:["usdot"] }, _meta:SIGNALS_TOOL_META, annotations:{readOnlyHint:true} },
     { name:"query_motus_events", description:"Query archived FMCSA MOTUS involuntary suspension notices and newly active motor carrier authorities; check get_archive_status for current coverage.", inputSchema:{ type:"object", properties:{ event_type:{ type:"string", enum:["suspension_notice","new_authority"] }, state:{ type:"string" }, min_power_units:{ type:"integer" }, limit:{ type:"integer" } } }, _meta:SIGNALS_TOOL_META, annotations:{readOnlyHint:true} },
     { name:"query_pending_cancellations", description:"Query unambiguous FMCSA BMC-35 notices present in the latest archived coherent source snapshot, not live insurance status. Historical archive: /api/bmc35/search. Missing or conflicting rows are not clearance.", inputSchema:{ type:"object", properties:{ state:{ type:"string" }, min_power_units:{ type:"integer" }, limit:{ type:"integer" } } }, _meta:SIGNALS_TOOL_META, annotations:{readOnlyHint:true} },
+    { name:"query_form_d_index", description:"Search the latest retained SEC Form D/D-A accession index by CIK, exact accession, form type or filing dates; shows index-only, archived identity matches and conflicts separately, not offering terms or complete coverage.", inputSchema:{type:"object",properties:{cik:{type:"string"},accession_no:{type:"string"},form_type:{type:"string",enum:["D","D/A"]},from_date:{type:"string"},to_date:{type:"string"},limit:{type:"integer",minimum:1,maximum:100},offset:{type:"integer",minimum:0,maximum:5000}},additionalProperties:false},annotations:{readOnlyHint:true} },
     { name:"query_form_d_filings", description:"Query archived XML-parsed SEC EDGAR Form D private offerings with reported offering size, amount sold, industry, state, and lead officer/GP; check get_archive_status for current coverage.", inputSchema:{ type:"object", properties:{ state:{ type:"string" }, industry:{ type:"string" }, min_offering_usd:{ type:"number" }, limit:{ type:"integer" } } }, _meta:SIGNALS_TOOL_META, annotations:{readOnlyHint:true} },
     { name:"query_federal_awards", description:"Query recent US federal prime contract awards ($250k-$25M commercial contractor band) from USAspending.gov.", inputSchema:{ type:"object", properties:{ state:{ type:"string" }, min_usd:{ type:"number" }, limit:{ type:"integer" } } }, _meta:SIGNALS_TOOL_META, annotations:{readOnlyHint:true} },
     { name:"check_dossier_coverage", description:"Free archive coverage check for a USDOT number, SEC CIK or exact Form D issuer. Returns counts and an optional $15 single-entity export link only for a unique match. No purchase is made.", inputSchema:{type:"object",properties:{target:{type:"string",maxLength:180}},required:["target"],additionalProperties:false}, annotations:{readOnlyHint:true} },
@@ -1040,6 +1042,16 @@ async function handleMcp(req, env) {
         { type:"text", text: JSON.stringify({ ok:true, count:r.results.length, total_matched:matching.length, coverage:snapshot.coverage, max_free_rows:100, commercial_export:bf, counterparty_investigation_escalation: escalation, ...(commercial_continuation ? { commercial_continuation } : {}), rows:r.results }, null, 2) },
         { type:"text", text: signalsMd("Latest Archived BMC-35 Notices", [`Returned **${r.results.length}** source-matched cancellation notice(s) (free MCP cap: 100 rows). Snapshot observed ${snapshot.coverage.source_snapshot_observed_utc}; not live insurance status.`, `Scoped CSV/JSON backfill up to 5,000 rows ($49): ${commercial_continuation ? commercial_continuation.recommended_offer.tracked_continue_url : PAY.backfill_49} (scope: \`${bf.scope_example}\`).`]) }
       ] } });
+    }
+    if(n==="query_form_d_index"){
+      await recordFunnelEvent(env,{stage:"SUBSTANTIVE_TOOL_USE",sourceTool:n,req});
+      const target=new URL("/api/form-d/observed-index",req.url);
+      if(!a||typeof a!=="object"||Array.isArray(a)||Object.values(a).some(v=>typeof v!=="string"&&typeof v!=="number"))
+        return jsonR({jsonrpc:"2.0",id,result:{isError:true,content:[{type:"text",text:"Invalid index query arguments."}]}});
+      for(const [k,v] of Object.entries(a))target.searchParams.append(k,String(v));
+      const resp=await handleObservedFormDIndex(req,env,target);
+      const body=await resp.text();
+      return jsonR({jsonrpc:"2.0",id,result:{...(resp.ok?{}:{isError:true}),content:[{type:"text",text:body}]}});
     }
     if (n === "query_form_d_filings") {
       await recordFunnelEvent(env, { stage: "SUBSTANTIVE_TOOL_USE", sourceTool: n, req });
@@ -1476,7 +1488,7 @@ export default {
     if (p === "/mcp") {
       if (req.method === "OPTIONS") return new Response(null,{status:204,headers:{"access-control-allow-origin":"*","access-control-allow-methods":"POST,OPTIONS","access-control-allow-headers":"content-type"}});
       if (req.method === "POST") return handleMcp(req, env);
-      return jsonR({ service:"dws-public-signals-mcp", version:VER, endpoint:"https://signals.estcheck.com/mcp", tools:["lookup_usdot_motus","query_motus_events","query_pending_cancellations","query_form_d_filings","query_federal_awards","get_archive_status","check_dossier_coverage"] });
+      return jsonR({ service:"dws-public-signals-mcp", version:VER, endpoint:"https://signals.estcheck.com/mcp", tools:["lookup_usdot_motus","query_motus_events","query_pending_cancellations","query_form_d_filings","query_form_d_index","query_federal_awards","get_archive_status","check_dossier_coverage"] });
     }
 
     if (p === "/api/status") {
@@ -1504,6 +1516,7 @@ export default {
       });
     }
 
+    if (p === "/api/form-d/observed-index" && req.method === "GET") return handleObservedFormDIndex(req,env,u);
     if (p === "/api/form-d/search" && req.method === "GET") return handleFormDSearch(req, env, u);
     if (p === "/api/motus/search" && req.method === "GET") return handleMotusSearch(req, env, u);
     if (p === "/api/bmc35/search" && req.method === "GET") return handleBmc35Search(req, env, u);
@@ -1594,6 +1607,7 @@ export default {
       const rows = (await env.DB.prepare("SELECT * FROM form_d_filings " + (c.length?"WHERE "+c.join(" AND "):"") + " ORDER BY file_date DESC, COALESCE(total_offering_usd,0) DESC LIMIT 60").bind(...v).all()).results;
       const body = "<span class='p o'>XML-PARSED SEC EDGAR FORM D FEED</span><h1>SEC Form D Daily Private Capital Offerings</h1><p class='lead'>Archived SEC EDGAR Form D &amp; D/A records directly from primary_doc.xml with instant self-serve Stripe checkout and CSV/JSON downloads.</p>"
         + await directArchiveCoverage(env, ["sec_form_d"])
+        + "<p class='m'><a href='/api/form-d/observed-index'>Latest observed SEC filing index</a> distinguishes index-only records from XML archive identity matches and conflicts. It is not a complete offering feed.</p>"
         + "<div class='c'><form class='in' method='GET' action='/form-d'><input name='state' placeholder='State (e.g. TEXAS)' value='"+esc(st)+"'><input name='industry' placeholder='Industry (e.g. Technology)' value='"+esc(ind)+"'><button class='btn s' type='submit'>Filter</button><a class='btn s' href='/api/form-d/sample.csv'>Free Sample CSV</a><a class='btn' style='margin-left:auto' href='"+PAY.formd_99mo+"'>Subscribe Daily Feed — $99/mo</a><a class='btn s' href='"+PAY.backfill_49+"'>Scoped Extract — $49</a></form>" + scopedBackfillNotice("formd") + "</div>"
         + "<h2>Latest Archived Form D Filings ("+rows.length+" shown)</h2><p class='m'>Amounts are issuer-reported per filing. Form D/A amendments may repeat earlier amounts; do not add them as new capital raised.</p><div class='sc'><table><thead><tr><th>Filed</th><th>Form</th><th>Issuer &amp; Location</th><th>Industry</th><th>Reported offering</th><th>Reported sold</th><th>Lead Officer / GP</th><th>XML</th></tr></thead><tbody>"
         + rows.map(r=>"<tr><td>"+esc(r.file_date)+"</td><td><span class='p'>"+esc(r.form_type)+"</span></td><td><strong>"+esc(r.entity_name)+"</strong><br><span class='m'>"+esc([r.city,r.state].filter(Boolean).join(", "))+" · CIK "+esc(r.cik)+"</span></td><td>"+esc(r.industry_group||"—")+"</td><td><strong>"+esc(fmtUsd(r.total_offering_usd))+"</strong></td><td>"+esc(fmtUsd(r.total_sold_usd))+"</td><td>"+esc(r.lead_related_person||"—")+"</td><td><a href='"+esc(r.edgar_url)+"' target='_blank' rel='noopener'>SEC</a></td></tr>").join("")
@@ -1638,7 +1652,7 @@ export default {
       const urls = ["/","/motus","/form-d","/awards","/participation",...dots.map(d=>"/dot/"+d.usdot_number)];
       return new Response('<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'+urls.map(x=>"<url><loc>https://signals.estcheck.com"+x+"</loc></url>").join("")+"</urlset>", { headers:{ "content-type":"application/xml; charset=utf-8" } });
     }
-    if (p === "/llms.txt") return new Response("# DWS Public Signals (EstCheck)\nCanonical URL: https://signals.estcheck.com/\nVersion: " + VER + "\nMCP Endpoint: POST https://signals.estcheck.com/mcp\nTools: lookup_usdot_motus, query_motus_events, query_pending_cancellations, query_form_d_filings, query_federal_awards, get_archive_status, check_dossier_coverage\nIndexed Historical Search APIs (v2.3.0): /api/form-d/search , /api/motus/search , /api/bmc35/search , /api/awards/search\nLatest observed BMC-35 source membership (not live insurance status): /api/bmc35/search?view=latest_snapshot\nFree Samples (50-row historical demo): /api/motus/sample.csv , /api/bmc35/sample.csv , /api/form-d/sample.csv , /api/awards/sample.csv\nInstant Checkout (Stripe Live + Automated Self-Serve Download):\n- Single-Entity Verified Dossier ($15): " + PAY.dossier_15 + " (enter exact USDOT or CIK reference from check_dossier_coverage)\n- Custom Backfill Extract ($49): " + PAY.backfill_49 + " (single-stream scoped CSV+JSON up to 5,000 rows; required scope format: " + BACKFILL_SCOPE_CONTRACT.required_scope_syntax + "; example: stream=motus state=TX 2026-12-01..2026-12-24)\n- FMCSA MOTUS Daily Feed ($79/mo): " + PAY.motus_79mo + "\n- SEC Form D Daily Feed ($99/mo): " + PAY.formd_99mo + "\nFulfillment Endpoint: https://signals.estcheck.com/fulfill?session_id={CHECKOUT_SESSION_ID}\nControl Plane JSON: https://signals.estcheck.com/api/control-plane\nCoverage: check get_archive_status before buying; archive records may be incomplete. Form D/A amendments repeat reported offering amounts, not new capital raised.\n", { headers:{ "content-type":"text/plain; charset=utf-8" } });
+    if (p === "/llms.txt") return new Response("# DWS Public Signals (EstCheck)\nCanonical URL: https://signals.estcheck.com/\nVersion: " + VER + "\nMCP Endpoint: POST https://signals.estcheck.com/mcp\nTools: lookup_usdot_motus, query_motus_events, query_pending_cancellations, query_form_d_filings, query_form_d_index, query_federal_awards, get_archive_status, check_dossier_coverage\nIndexed Historical Search APIs (v2.3.0): /api/form-d/search , /api/motus/search , /api/bmc35/search , /api/awards/search\nLatest observed BMC-35 source membership (not live insurance status): /api/bmc35/search?view=latest_snapshot\nLatest retained SEC Form D accession index, archive identity status and gaps (not XML terms): /api/form-d/observed-index\nFree Samples (50-row historical demo): /api/motus/sample.csv , /api/bmc35/sample.csv , /api/form-d/sample.csv , /api/awards/sample.csv\nInstant Checkout (Stripe Live + Automated Self-Serve Download):\n- Single-Entity Verified Dossier ($15): " + PAY.dossier_15 + " (enter exact USDOT or CIK reference from check_dossier_coverage)\n- Custom Backfill Extract ($49): " + PAY.backfill_49 + " (single-stream scoped CSV+JSON up to 5,000 rows; required scope format: " + BACKFILL_SCOPE_CONTRACT.required_scope_syntax + "; example: stream=motus state=TX 2026-12-01..2026-12-24)\n- FMCSA MOTUS Daily Feed ($79/mo): " + PAY.motus_79mo + "\n- SEC Form D Daily Feed ($99/mo): " + PAY.formd_99mo + "\nFulfillment Endpoint: https://signals.estcheck.com/fulfill?session_id={CHECKOUT_SESSION_ID}\nControl Plane JSON: https://signals.estcheck.com/api/control-plane\nCoverage: check get_archive_status before buying; archive records may be incomplete. Form D/A amendments repeat reported offering amounts, not new capital raised.\n", { headers:{ "content-type":"text/plain; charset=utf-8" } });
 
     if (p === "/") {
       const [st, topM, topF] = await Promise.all([
