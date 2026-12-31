@@ -11,6 +11,7 @@ A standalone LLM cannot continuously poll FMCSA MOTUS, drain BMC-35 pending canc
 
 - `verify_motor_carrier_motus` — check live carrier insurance suspension and BMC-35 pending cancellation status
 - `audit_sec_form_d_issuer` — inspect XML-parsed Form D private placement offerings and issuer totals
+- `query_form_d_index` — inspect retained SEC accession candidates, index-only records, XML archive identity matches and date/issuer conflicts. Index-only is not a parsed filing or buying recommendation.
 - `screen_federal_contractor_awards` — screen rolling USAspending $250k–$25M commercial prime awards
 
 ## Coverage & hygiene boundaries

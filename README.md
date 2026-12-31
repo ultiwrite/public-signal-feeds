@@ -57,7 +57,7 @@ Continuous, paginated public-record commercial intelligence archived with SHA-25
 
 ## Why Claude or ChatGPT Cannot Replace This Server
 
-General-purpose AI models cannot independently maintain paginated post-L&I US DOT FMCSA MOTUS Socrata joins (after legacy `li-public.fmcsa.dot.gov` retired on May 14, 2026), track pre-suspension BMC-35 X-dates continuously, or archive SHA-256 content-addressed SEC EDGAR Form D `primary_doc.xml` extracts. Connect this server directly so your AI client queries authoritative, timestamped public records instead of guessing from web snippets.
+General-purpose AI models cannot independently maintain paginated post-L&I US DOT FMCSA MOTUS Socrata joins (after legacy `li-public.fmcsa.dot.gov` retired on May 14, 2026), track pre-suspension BMC-35 X-dates continuously, or retain timestamped SEC filing indexes and digests of validated Form D `primary_doc.xml` reads. Connect this server directly so your AI client queries authoritative, timestamped public records instead of guessing from web snippets.
 
 ## Remote MCP Tools, Interactive MCP Apps UI & Prompts (`POST https://signals.estcheck.com/mcp`, v2.2.0)
 
@@ -124,6 +124,16 @@ service or checkout changes.
 
 Source documentation: [SEC Accessing EDGAR Data](https://www.sec.gov/search-filings/edgar-search-assistance/accessing-edgar-data)
 and [EDGAR Full Text Search FAQ](https://www.sec.gov/edgar/search/efts-faq.html).
+
+### Latest observed SEC Form D accession index (2.4.5)
+
+Use `GET /api/form-d/observed-index` or MCP `query_form_d_index` to inspect the latest retained SEC index before purchasing an XML archive extract. Filter by exact accession, CIK candidate, form type or filing date; results are bounded to 100 rows per page. Example:
+
+`https://signals.estcheck.com/api/form-d/observed-index?cik=2168696&limit=25`
+
+Each returned index candidate has a separate archive state: `archived_identity_matches`, `index_only`, or `archive_identity_conflict`. A match means stored accession, CIK candidate, reported filing date and form type agree with the retained index. It does not prove that offering terms are correct or the underlying XML body is retained. The archived record's registered source digest is distinct from the index snapshot SHA-256; older `r2_key` values may refer to the index receipt, not a raw XML file. Index-only records are not included as XML-parsed paid export rows. Late dissemination does not make an old filing a newly filed offering.
+
+This view fails closed on stale, missing, tampered or invalid receipts or archive read failures. Exact source scope, per-day provisional coverage and excluded source conflicts are disclosed. An empty result is not proof that no filing exists. No new upstream acquisition or payment operation is performed.
 
 ### Latest observed BMC-35 membership versus the historical archive (2.4.4)
 
