@@ -113,3 +113,62 @@ export function measureBmcSnapshot(plan, postRows) {
     `archive_key_read_complete=${membershipComplete}`,`offset=${plan.offset}`,`next_offset=${nextOffset}`].join(", ");
   return {matching,missing,rawTotal,comp,status,notes,nextOffset,membershipComplete,changedRemaining,projectionUnknown};
 }
+
+/** Latest coherent archived FMCSA membership, not live insurance verification.
+ * Full source receipt is already acquired by the existing scheduled collector.
+ * A raw archive row or a future effective date alone never identifies membership.
+ */
+export async function readLatestBmcSnapshot(env, now = new Date()) {
+  const unavailable = reason => ({ ok:false, reason, scope:"latest_observed_snapshot", rows:[], coverage:null });
+  try {
+    const run=await env.DB.prepare("SELECT run_id,started_at,finished_at,records_fetched,r2_key,payload_sha256,status FROM harvest_runs WHERE source='fmcsa_bmc35_pending' ORDER BY started_at DESC,run_id DESC LIMIT 1").first();
+    if(!run||run.status!=="ok")return unavailable("latest_acquisition_unavailable");
+    const today=now.toISOString().slice(0,10), age=+now-Date.parse(run.finished_at);
+    if(!Number.isFinite(age)||age<0||age>12*60*60*1000)return unavailable("source_snapshot_stale");
+    if(!/^[a-f0-9]{64}$/.test(run.payload_sha256||"")||
+       run.r2_key!==`bmc35-pending/${today}/${run.payload_sha256}.json`)return unavailable("current_day_snapshot_unavailable");
+    const object=await env.ARCHIVE.get(run.r2_key);
+    if(!object||!Number.isSafeInteger(object.size)||object.size<2||object.size>BMC_MAX_RESPONSE_BYTES)return unavailable("snapshot_body_unavailable_or_oversize");
+    const bytes=await object.arrayBuffer();
+    if(bytes.byteLength!==object.size||bytes.byteLength>BMC_MAX_RESPONSE_BYTES)return unavailable("snapshot_body_length_mismatch");
+    const hash=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",bytes)),b=>b.toString(16).padStart(2,"0")).join("");
+    if(hash!==run.payload_sha256)return unavailable("snapshot_digest_mismatch");
+    const s=JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes));
+    if(s.schema!=="bmc35-source-snapshot@1"||s.scope_date!==today||s.snapshot_coherent!==true||s.offset!==0||
+       !Array.isArray(s.rows)||s.source_rows_returned!==s.rows.length||run.records_fetched!==s.rows.length)return unavailable("snapshot_scope_incoherent");
+    const plan=buildBmcSnapshotPlan({rows:s.rows,before:s.count_before,after:s.count_after,offset:s.offset,todayC:today.replaceAll("-",""),knownRows:[],batchLimit:1});
+    if(!plan.coherent)return unavailable("snapshot_scope_incoherent");
+    const ar=await env.DB.prepare("SELECT cancel_key,usdot_number,docket_number,legal_name,phy_city,phy_state,phy_zip,power_units,add_date,hm_ind,ins_form_code,ins_type_desc,policy_no,insurance_company_name,max_cov_amount,effective_date,cancl_effective_date,first_observed_utc,last_seen_utc,source_sha256,r2_key FROM motus_pending_cancellations WHERE cancl_effective_date >= ? ORDER BY cancel_key LIMIT ?").bind(today,BMC_DB_KEY_LIMIT+1).all();
+    if(!Array.isArray(ar.results)||ar.results.length>BMC_DB_KEY_LIMIT)return unavailable("archive_membership_read_incomplete");
+    const byKey=new Map(ar.results.map(r=>[r.cancel_key,r])), rows=[];
+    let missing=0,unmatched=0;
+    for(const entry of plan.eligibleEntries){
+      const r=byKey.get(entry.key);
+      if(!r){missing++;continue}
+      const source=entry.row, expectedKey=bmcArchiveKey({usdot_number:r.usdot_number,policy_no:r.policy_no,cancl_effective_date:String(r.cancl_effective_date||"").replaceAll("-","")},today.replaceAll("-",""));
+      if(expectedKey!==entry.key||projectionState(entry,r)!=="matched"){unmatched++;continue}
+      rows.push({...r,source_snapshot_observed_utc:run.finished_at,source_snapshot_sha256:hash,source_membership:"observed_in_latest_snapshot"});
+    }
+    rows.sort((a,b)=>a.cancl_effective_date.localeCompare(b.cancl_effective_date)||
+      Number(b.power_units??0)-Number(a.power_units??0)||a.cancel_key.localeCompare(b.cancel_key));
+    const coverage={status:missing===0&&unmatched===0&&plan.collisionKeys.length===0&&plan.exactDuplicateRows===0&&plan.invalidRows===0?"matched_observed_snapshot":"partial_observed_snapshot",scope:"latest_observed_snapshot",source_snapshot_date:today,source_snapshot_observed_utc:run.finished_at,
+      source_snapshot_sha256:hash,raw_source_rows:s.rows.length,eligible_unique_keys:plan.eligibleEntries.length,
+      matched_archive_keys:plan.eligibleEntries.length-missing,matched_source_projection_rows:rows.length,
+      missing_eligible_keys:missing,unmatched_source_projections:unmatched,conflicting_keys:plan.collisionKeys.length,
+      exact_duplicate_rows:plan.exactDuplicateRows,invalid_rows:plan.invalidRows,source_snapshot_coherent:true,
+      full_source_coverage_established:missing===0&&unmatched===0&&plan.collisionKeys.length===0&&plan.exactDuplicateRows===0&&plan.invalidRows===0,
+      absent_does_not_establish_clear:true,absentDoesNotEstablishClear:true,
+      notice:"These are unambiguous notices observed in the latest archived source snapshot and matched to stored source fields, not live insurance status. Conflicting or missing projections are excluded. Carrier census/enrichment comes from prior archive observations and may be stale. An absent notice does not establish insurance, clearance, replacement, rescission or active authority."};
+    return {ok:true,scope:"latest_observed_snapshot",rows,coverage};
+  } catch { return unavailable("snapshot_or_archive_read_failed"); }
+}
+
+export function filterLatestBmcRows(rows,{q="",usdot=null,state="",insurer="",fromDate=null,toDate=null,minPowerUnits=null}={}){
+  const lower=v=>String(v??"").toLowerCase();
+  const needle=lower(q), dotNeedle=String(q).replace(/[^0-9]/g,"")||q;
+  return rows.filter(r=>
+    (!q||[r.legal_name,r.docket_number,r.insurance_company_name,r.phy_city].some(v=>lower(v).includes(needle))||String(r.usdot_number)===dotNeedle)&&
+    (!usdot||Number(r.usdot_number)===Number(usdot))&&(!state||String(r.phy_state??"").toUpperCase()===state)&&
+    (!insurer||lower(r.insurance_company_name).includes(lower(insurer)))&&(!fromDate||r.cancl_effective_date>=fromDate)&&
+    (!toDate||r.cancl_effective_date<=toDate)&&(minPowerUnits===null||Number(r.power_units??0)>=minPowerUnits));
+}
