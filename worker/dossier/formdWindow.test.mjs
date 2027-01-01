@@ -78,7 +78,7 @@ function environment(){
  CREATE TABLE ingestion_cursors(stream TEXT PRIMARY KEY,cursor_date TEXT,cursor_offset INTEGER,upstream_total INTEGER,ingested_total INTEGER,failed_count INTEGER,coverage_pct REAL,last_run_utc TEXT,status TEXT,notes TEXT);
  CREATE TABLE harvest_runs(run_id TEXT PRIMARY KEY,started_at TEXT,finished_at TEXT,source TEXT,records_fetched INTEGER,records_upserted INTEGER,r2_key TEXT,payload_sha256 TEXT,status TEXT,error TEXT);`)
  const objects=new Map()
- const env={HARVEST_SECRET:'synthetic-only',DB:{prepare(sql){const stmt=db.prepare(sql);const bind=(...args)=>({all:async()=>({results:stmt.all(...args)}),first:async()=>stmt.get(...args)??null,run:async()=>({meta:{changes:stmt.run(...args).changes}})});return {...bind(),bind}},async batch(stmts){return Promise.all(stmts.map(s=>s.run()))}},ARCHIVE:{async head(k){return objects.has(k)?{}:null},async put(k,data){objects.set(k,data)}}}
+ const env={HARVEST_SECRET:'synthetic-only',DB:{prepare(sql){const stmt=db.prepare(sql);const bind=(...args)=>({all:async()=>({results:stmt.all(...args)}),first:async()=>stmt.get(...args)??null,run:async()=>({meta:{changes:stmt.run(...args).changes}})});return {...bind(),bind}},async batch(stmts){return Promise.all(stmts.map(s=>s.run()))}},ARCHIVE:{async head(k){return objects.has(k)?{}:null},async get(k){if(!objects.has(k))return null;const b=new TextEncoder().encode(objects.get(k));return {size:b.byteLength,arrayBuffer:async()=>b.buffer}},async put(k,data){objects.set(k,data)}}}
  return {db,objects,env}
 }
 test('actual Worker harvest retains source dates and conflicts, validates XML, uses exact current membership rather than archive window total',async()=>{
@@ -127,4 +127,30 @@ test('machine-readable coverage discloses discovered-only denominator even at 10
  const projected=projectFormDCursor({stream:'sec_form_d',status:'partial',coverage_pct:100,notes:'mode=x, coverage_basis=observed_unique_accessions_not_full_window, matched=20'})
  assert.equal(projected.coverage_of_discovered_only,true);assert.equal(projected.full_window_coverage_established,false)
  assert.equal(projectFormDCursor({stream:'sec_form_d',status:'complete',coverage_pct:100,notes:'legacy'}).full_window_coverage_established,false)
+})
+
+test('canonical scheduled harvest carries expired missing candidates from exact prior receipt and preserves current denominator',async()=>{
+ const {db,objects,env}=environment();const now=new Date(), stamp=new Date(now-6*3600000).toISOString()
+ const priorDay=stamp.slice(0,10), start=new Date(now-7*86400000).toISOString().slice(0,10)
+ const expired=new Date(now-8*86400000).toISOString().slice(0,10)
+ const represented=f(80,expired), other=f(81,expired)
+ const snapshot={schema:'formd-window-membership@2',captured_utc:stamp,startdt:expired,enddt:priorDay,unique_adsh:2,filings:[represented,other],source_conflicting_accessions:[]}
+ const body=JSON.stringify(snapshot), hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(body))),b=>b.toString(16).padStart(2,'0')).join('')
+ const key='form-d-index/'+priorDay+'/'+hash+'.json';objects.set(key,body)
+ db.prepare("INSERT INTO harvest_runs VALUES (?,?,?,'sec_form_d_complete',2,0,?,?,'ok',NULL)").run('prev',stamp,stamp,key,hash)
+ const oldFetch=globalThis.fetch;let xmlCalls=0
+ globalThis.fetch=async input=>{
+   const u=new URL(input)
+   if(u.pathname.includes('daily-index'))return new Response('no daily data',{status:404})
+   if(u.hostname==='efts.sec.gov')return Response.json({hits:{total:{value:0,relation:'eq'},hits:[]}})
+   if(u.pathname.endsWith('primary_doc.xml')){xmlCalls++;return new Response(xml())}
+   assert.fail('unexpected upstream')
+ }
+ try{
+   const r=await worker.fetch(new Request('https://signals.estcheck.com/api/harvest?source=formd',{method:'POST',headers:{authorization:'Bearer synthetic-only'}}),env)
+   const result=(await r.json()).results.formd;assert.equal(result.ok,true,result.error)
+   assert.equal(result.upstream_total,0);assert.equal(result.parsed_new,2);assert.equal(result.recovery_completed,2);assert.equal(result.recovery_pending,0);assert.equal(xmlCalls,2)
+   const receipt=JSON.parse([...objects.values()].at(-1));assert.equal(receipt.upstream_total,0);assert.equal(receipt.filings.length,0);assert.equal(receipt.recovery_candidates.length,2);assert.equal(receipt.recovery_candidates[0].index_receipt_sha256,hash)
+   assert.equal(db.prepare('SELECT COUNT(*) n FROM form_d_filings WHERE file_date=?').get(expired).n,2)
+ }finally{globalThis.fetch=oldFetch;db.close()}
 })

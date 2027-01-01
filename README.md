@@ -147,3 +147,7 @@ source fields are excluded and counted. The last acquisition timestamp and
 coverage are explicit; missing/stale/corrupt snapshots are unavailable, not
 empty clearance. Census enrichment remains historical. Neither membership
 nor absence establishes present insurance, rescission or authority.
+
+### Form D acquisition continuity (2.4.6)
+
+Scheduled ingestion keeps an exact digest-validated predecessor receipt. Observed but not yet XML-acquired accessions that age out of the rolling window remain eligible for recovery, with original index receipt SHA-256 and exact accession/CIK/date/form identity. This recovery queue is separate from current-window membership and never inflates the current coverage denominator. At most five historical attempts share the existing 35 scheduled XML-attempt budget (not extra SEC requests); archive conflicts are not overwritten. The cursor discloses recovery state, pending count, conflicts and queue overflow. Recovery is bounded to 2,000 pending candidates; earlier historical coverage is not established, and index receipts are not proof of offering terms or retained XML bytes.
