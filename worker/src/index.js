@@ -39,7 +39,8 @@ import {
 } from "./telemetryConversion.js";
 import { BMC_SNAPSHOT_LIMIT, BMC_MAX_RESPONSE_BYTES, BMC_DB_KEY_LIMIT, authoritativeCount,
   bmcSnapshotOffset, bmcArchiveKey, buildBmcSnapshotPlan, measureBmcSnapshot, readLatestBmcSnapshot, filterLatestBmcRows } from "./bmcCoverage.js";
-const VER = "2.4.5";
+import { readFormDRecoveryParent, buildFormDRecoveryCandidates, boundFormDRecovery } from "./formdRecovery.js";
+const VER = "2.4.6";
 const SEC_UA = "DWS-Public-Signals/2.0 (dennisl@dwsoffshorepartners.com)";
 const DOT_UA = "DWS-Public-Signals/2.0";
 const INDEXNOW_KEY = "e8c4f19b7a2d4c6e91f0b3a8d5e72c14";
@@ -348,12 +349,17 @@ async function harvestFormDComplete(env, maxNew = 40) {
     const filings = indexResult.filings;
     const current=f=>f.fd>=startdt&&f.fd<=enddt;
     const currentKeys=new Set(filings.filter(current).map(f=>f.adsh));
-    const priorRows=await formDArchiveRows(env,filings);
+    const parent=await readFormDRecoveryParent(env,startdt,new Date(started));
+    const recovery=buildFormDRecoveryCandidates(parent,filings,indexResult.conflictingAccessions,startdt);
+    const priorRows=await formDArchiveRows(env,[...filings,...recovery.candidates]);
     const before=formDArchiveMembership(filings,priorRows);
+    const priorRecovery=formDArchiveMembership(recovery.candidates,priorRows);
+    const boundedRecovery=boundFormDRecovery(priorRecovery.missing);
+    const recoveryContinuityLimited=parent.state!=="verified_prior_receipt"||parent.snapshot?.recovery_continuity_limited===true||boundedRecovery.overflow>0;
     // Oldest unacquired filings first so the rolling window doesn't strand them;
     // reserve up to five of the existing request budget for late historical records.
     const previous=await env.DB.prepare("SELECT notes FROM ingestion_cursors WHERE stream='sec_form_d'").first();
-    const attempt=selectFormDWindowAttempt(before.missing,startdt,enddt,maxNew,previous?.notes);
+    const attempt=selectFormDWindowAttempt([...before.missing,...boundedRecovery.candidates],startdt,enddt,maxNew,previous?.notes);
     const todo=indexResult.rateLimited?[]:attempt.todo;
     const dCount = filings.filter(x => current(x)&&x.ft === "D").length;
     const daCount = filings.filter(x => current(x)&&x.ft === "D/A").length;
@@ -364,7 +370,9 @@ async function harvestFormDComplete(env, maxNew = 40) {
       coverage_basis:indexResult.coverageBasis,upstream_total:indexResult.upstreamTotal,
       unique_adsh:filings.length,form_d_count:dCount,form_da_count:daCount,
       source_days:indexResult.days,source_conflicting_accessions:indexResult.conflictingAccessions,
-      remaining_before:before.missing.length,observed_archive_conflicts:priorRows.filter(r=>before.conflicting.includes(r.accession_no)),
+      remaining_before:before.missing.length,recovery_state:parent.state,recovery_continuity_limited:recoveryContinuityLimited,recovery_parent_sha256:parent.sha||null,
+      recovery_candidates:boundedRecovery.candidates,recovery_overflow:boundedRecovery.overflow,
+      recovery_conflicts:recovery.conflicts+priorRecovery.conflicting.length,observed_archive_conflicts:priorRows.filter(r=>before.conflicting.includes(r.accession_no)),
       // Exact source candidate membership; source-day observations preserve
       // alternative dates, including earlier-date filings disseminated later.
       filings:filings.map(({adsh,cik,cikCandidates,fd,ft,disseminationDay})=>({adsh,cik,cikCandidates,fd,ft,disseminationDay})),
@@ -394,7 +402,9 @@ async function harvestFormDComplete(env, maxNew = 40) {
       const writes=await env.DB.batch(stmts);
       inserted=writes.reduce((n,w)=>n+(Number(w.meta?.changes)||0),0);
     }
-    const after=formDArchiveMembership(filings,await formDArchiveRows(env,filings));
+    const afterRows=await formDArchiveRows(env,[...filings,...boundedRecovery.candidates]);
+    const after=formDArchiveMembership(filings,afterRows);
+    const recoveryAfter=formDArchiveMembership(boundedRecovery.candidates,afterRows);
     const matchedCurrent=after.matched.filter(id=>currentKeys.has(id)).length;
     const missingCurrent=after.missing.filter(current).length;
     const conflictCurrent=after.conflicting.filter(id=>currentKeys.has(id)).length;
@@ -406,14 +416,14 @@ async function harvestFormDComplete(env, maxNew = 40) {
       ", late_disseminated_accessions="+lateCandidates+", late_missing="+(after.missing.length-missingCurrent)+
       ", late_archive_conflicts="+(after.conflicting.length-conflictCurrent)+", source_conflicts="+indexResult.conflictingAccessions.length+
       ", master_days="+indexResult.days.filter(d=>d.source==="sec_daily_master"&&d.complete).length+
-      ", provisional_days="+indexResult.days.filter(d=>!d.complete).length+", rate_limited="+indexResult.rateLimited+", current_attempt_after="+lastCurrentAttempt+", late_attempt_after="+lastLateAttempt+", indexed_D="+dCount+", indexed_DA="+daCount+
+      ", provisional_days="+indexResult.days.filter(d=>!d.complete).length+", rate_limited="+indexResult.rateLimited+", current_attempt_after="+lastCurrentAttempt+", late_attempt_after="+lastLateAttempt+", recovery_state="+parent.state+", recovery_continuity_limited="+recoveryContinuityLimited+", recovery_pending="+recoveryAfter.missing.length+", recovery_overflow="+boundedRecovery.overflow+", recovery_conflicts="+(recovery.conflicts+priorRecovery.conflicting.length+recoveryAfter.conflicting.length)+", indexed_D="+dCount+", indexed_DA="+daCount+
       (indexResult.indexWarning?", warn="+indexResult.indexWarning:"");
     const state=indexResult.partialIndex||indexResult.rateLimited||after.conflicting.length?"partial":missingCurrent>0?"draining":"complete";
     await upsertCursor(env,"sec_form_d",enddt,matchedCurrent,currentKeys.size,matchedCurrent,failed+after.conflicting.length+indexResult.conflictingAccessions.length,state,cursorNotes);
     await env.DB.prepare("INSERT INTO harvest_runs VALUES (?,?,?,'sec_form_d_complete',?,?,?,?,'ok',?)").bind(runId,started,new Date().toISOString(),filings.length,inserted,key,hash,indexResult.indexWarning).run();
     return {ok:true,source_mode:indexResult.sourceMode,unique_upstream:filings.length,upstream_total:currentKeys.size,
       parsed_new:inserted,failed,window_db_total:matchedCurrent,db_total:dbTotal,remaining:missingCurrent,
-      archive_conflicts:after.conflicting.length,late_candidates:lateCandidates,index_warning:indexResult.indexWarning};
+      archive_conflicts:after.conflicting.length,late_candidates:lateCandidates,recovery_completed:recoveryAfter.matched.length,recovery_pending:recoveryAfter.missing.length,recovery_overflow:boundedRecovery.overflow,recovery_state:parent.state,recovery_continuity_limited:recoveryContinuityLimited,index_warning:indexResult.indexWarning};
   } catch (err) {
     await env.DB.prepare("INSERT INTO harvest_runs VALUES (?,?,?,'sec_form_d_complete',0,0,NULL,NULL,'error',?)").bind(runId,started,new Date().toISOString(),String(err?.message||err)).run();
     try{await env.DB.prepare("UPDATE ingestion_cursors SET status='error',notes=CASE WHEN instr(COALESCE(notes,''),'latest acquisition failed')>0 THEN notes ELSE substr(COALESCE(notes,''),1,1500)||' | latest acquisition failed; prior coverage retained' END WHERE stream='sec_form_d'").run()}catch{}
