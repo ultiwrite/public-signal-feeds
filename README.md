@@ -35,6 +35,10 @@ The public sample is limited to 50 rows. On December 18, a 50-row snapshot misse
 
 Each match links to SEC XML. The command counts each CIK and accession pair once, flags amendments and lists identical normalized names shared across CIKs. A match also includes an optional one-issuer dossier link. No purchase occurs when you run the command.
 
+## Historical Form D extracts (operator-run)
+
+For a scoped historical quarter, [the offline SEC quarterly extract workflow](cli/FORMD_QUARTERLY.md) joins the published submission, issuer, and offering tables by accession, with source digests, precise CIK/state filters and explicit amendment/coverage limitations. It does not replace the live primary-XML archive or change paid entitlement or fulfillment.
+
 ## Feed coverage
 
 Continuous, paginated public-record commercial intelligence archived with SHA-256 content-addressed receipts on Cloudflare R2 + D1:
